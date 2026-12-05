@@ -15,7 +15,6 @@ use Capell\MigrationAssistant\Enums\ImportSessionStatus;
 use Capell\Tests\Fixtures\Models\User;
 use Capell\WordPressImporter\Actions\ExecuteWordPressWxrImportAction;
 use Capell\WordPressImporter\Tests\Fixtures\StaticWordPressMediaHostResolver;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Storage;
@@ -47,22 +46,15 @@ it('imports the theme fixture site with every post, page, author and term, and n
     $priya = User::factory()->create(['email' => 'priya@fixture-site.example.test']);
     $usersBefore = User::query()->count();
 
-    // Redirects rejects writes inside a transaction, and RefreshDatabase holds the test in one.
-    DB::commit();
-
-    try {
-        $session = ExecuteWordPressWxrImportAction::run(
-            THEME_FIXTURE_SITE_EXPORT,
-            new ExternalPageImportTargetData(
-                siteId: $this->site->id,
-                layoutId: $this->layout->id,
-                blueprintId: $this->type->id,
-                languageId: (int) $this->site->language_id,
-            ),
-        )->session->refresh();
-    } finally {
-        DB::beginTransaction();
-    }
+    $session = ExecuteWordPressWxrImportAction::run(
+        THEME_FIXTURE_SITE_EXPORT,
+        new ExternalPageImportTargetData(
+            siteId: $this->site->id,
+            layoutId: $this->layout->id,
+            blueprintId: $this->type->id,
+            languageId: (int) $this->site->language_id,
+        ),
+    )->session->refresh();
 
     $summary = is_array($session->result_summary) ? $session->result_summary : [];
     $pages = Page::query()->withoutGlobalScopes()->where('site_id', $this->site->getKey())->get();

@@ -19,8 +19,8 @@ use Capell\WordPressImporter\Actions\ConvertWordPressGutenbergBlocksAction;
 use Capell\WordPressImporter\Actions\ExecuteWordPressWxrImportAction;
 use Capell\WordPressImporter\Actions\ReadWordPressWxrAction;
 use Illuminate\Support\Arr;
-use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Date;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Storage;
@@ -81,9 +81,6 @@ function wordpressFidelityImport(string $xml, Site $site, Layout $layout, Bluepr
     $path = tempnam(sys_get_temp_dir(), 'capell-wxr-fidelity-');
     file_put_contents($path, $xml);
 
-    // Redirects intentionally rejects redirect writes inside a transaction, so suspend the test one.
-    DB::commit();
-
     try {
         return ExecuteWordPressWxrImportAction::run(
             $path,
@@ -97,7 +94,7 @@ function wordpressFidelityImport(string $xml, Site $site, Layout $layout, Bluepr
             $updateFields,
         )->session->refresh();
     } finally {
-        DB::beginTransaction();
+        unlink($path);
     }
 }
 
@@ -331,9 +328,9 @@ it('creates one address per imported page and a rollback leaves no imported page
 it('keeps an import rollbackable when its own later writes land in a later second than the recorded provenance', function (): void {
     // Every rollback report write moves the clock on, so any import-owned page save that follows provenance
     // recording (parent links, media, authors, baselines) gets a newer updated_at than the provenance holds.
-    Carbon::setTestNow(now()->startOfSecond());
+    Date::setTestNow(now()->startOfSecond());
     ImportRollbackReport::created(static function (): void {
-        Carbon::setTestNow(now()->addSeconds(2));
+        Date::setTestNow(now()->addSeconds(2));
     });
 
     $session = wordpressFidelityImport(wordpressFidelityExport(), $this->site, $this->layout, $this->type);
@@ -351,7 +348,7 @@ it('still refuses to roll back an imported page edited after the import complete
     $session = wordpressFidelityImport(wordpressFidelityExport(), $this->site, $this->layout, $this->type);
     $page = wordpressFidelityPage('Fidelity page');
 
-    Carbon::setTestNow(now()->addMinute());
+    Date::setTestNow(now()->addMinute());
     $page->forceFill(['name' => 'Edited by an editor'])->save();
 
     $rollback = wordpressFidelityRollback($session, $this->authenticatedUser());
