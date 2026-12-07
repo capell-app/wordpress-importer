@@ -47,6 +47,9 @@
             "class": "Capell\\WordPressImporter\\Health\\WordpressImporterHealthCheck"
         }
     ],
+    "uninstall": {
+        "dataBehaviour": "keeps"
+    },
     "database": {
         "migrations": false,
         "settings": false,
