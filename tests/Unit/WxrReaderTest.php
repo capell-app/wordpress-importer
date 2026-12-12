@@ -192,7 +192,7 @@ XML);
 
         expect($result->rows[0]['post_content'])
             ->toBe('<p>Before</p>Keep this useful text<p>After</p>')
-            ->not->toContain('capell-wordpress', 'data-shortcode', 'data-attributes')
+            ->not->toContain('capell-wordpress')->not->toContain('data-shortcode')->not->toContain('data-attributes')
             ->and($result->rows[0]['post_content_raw'])->toContain('[notice tone="info"]')
             ->and($result->rows[0]['shortcodes'])->toBe(['notice', 'gallery']);
     } finally {

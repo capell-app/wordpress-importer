@@ -40,7 +40,7 @@ it('declares the shipped wordpress importer manifest surfaces', function (): voi
         ->and(data_get($manifest, 'commercial.requestedCertification'))->toBe('first-party')
         ->and(data_get($manifest, 'commercial.supportPolicy'))->toBe('priority')
         ->and(data_get($manifest, 'commercial.privateDocsRequested'))->toBeTrue()
-        ->and($composer['license'] ?? null)->toBe('proprietary')
+        ->and($composer['license'] ?? null)->toBe('MIT')
         ->and(class_exists(ImportWordPressWxrCommand::class))->toBeTrue()
         ->and($contributions)->toContain([
             'type' => 'console-command',
