@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 namespace Capell\WordPressImporter\Actions;
 
+use Capell\Core\Models\Page;
 use Capell\MigrationAssistant\Actions\CreateImportRollbackReportAction;
 use Capell\MigrationAssistant\Actions\Imports\ExecuteExternalPageImportAction;
 use Capell\MigrationAssistant\Actions\SealImportRollbackProvenanceAction;
 use Capell\MigrationAssistant\Data\ExternalImportPreview;
 use Capell\MigrationAssistant\Data\ExternalImportReadResult;
+use Capell\MigrationAssistant\Data\ExternalPageImportTargetData;
 use Capell\MigrationAssistant\Enums\ImportSessionStatus;
 use Capell\MigrationAssistant\Events\ImportCompleted;
 use Capell\MigrationAssistant\Events\ImportCompleting;
@@ -16,6 +18,9 @@ use Capell\MigrationAssistant\Events\ImportFailed;
 use Capell\MigrationAssistant\Models\ImportSession;
 use Capell\MigrationAssistant\Services\Import\ExternalImportPreviewBuilder;
 use Capell\MigrationAssistant\Services\Import\ImportExecutionReport;
+use Capell\MigrationAssistant\Support\ImportActor;
+use Capell\MigrationAssistant\Support\ImportNotes;
+use Capell\MigrationAssistant\Support\ImportTarget;
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Contracts\Filesystem\Filesystem;
 use Illuminate\Database\Eloquent\Model;
@@ -35,12 +40,19 @@ final class ExecuteWordPressSpoolSessionAction
     {
         $actor = $this->actor($session->user_id);
         $authorizedTarget = ReauthorizeWordPressWxrSessionAction::run($session, $actor);
+
+        return ImportActor::run($actor, fn (): ImportExecutionReport => $this->importInto($session, $authorizedTarget, $actor), $authorizedTarget->siteId);
+    }
+
+    private function importInto(ImportSession $session, ExternalPageImportTargetData $authorizedTarget, ?Authenticatable $actor): ImportExecutionReport
+    {
+        ImportTarget::mustBeOpen($session);
         $manifest = $this->wordpressManifest($session);
         $chunkPaths = $this->chunkPaths($manifest);
         $defaultPageAttributes = $authorizedTarget->pageAttributes();
         $siteId = is_numeric($defaultPageAttributes['site_id']) ? (int) $defaultPageAttributes['site_id'] : null;
         $disk = Storage::disk($this->diskName($manifest));
-        $summary = is_array($session->result_summary) ? $session->result_summary : [];
+        $summary = $this->fromFirstFailure(is_array($session->result_summary) ? $session->result_summary : []);
         $checkpoint = is_array($summary['wordpress_checkpoint'] ?? null) ? $summary['wordpress_checkpoint'] : [];
         $nextChunkIndex = is_numeric($checkpoint['next_chunk_index'] ?? null) ? (int) $checkpoint['next_chunk_index'] : 0;
         $counter = count($chunkPaths);
@@ -81,6 +93,8 @@ final class ExecuteWordPressSpoolSessionAction
                     $summary,
                     UpdateExistingWordPressPagesAction::run($rows, $siteId, $updateFields, $session),
                 );
+                // A retry finds these pages up to date, and still has to fetch their pictures.
+                $session->forceFill(['result_summary' => $summary])->save();
             }
             $chunkResult = ExecuteExternalPageImportAction::run(
                 preview: $preview,
@@ -88,6 +102,10 @@ final class ExecuteWordPressSpoolSessionAction
                 existingSession: $session,
                 finalize: false,
                 actor: $actor,
+                // Later, such as in a retry, the owner may have written on the page already.
+                afterCreating: static fn (array $pageIds): int => RecordWordPressImportBaselineAction::run(
+                    Page::query()->withoutGlobalScopes()->whereKey($pageIds)->get(),
+                ),
             );
             $recoveredPageIds = ResolveWordPressImportedPageIdsAction::run($rows, $session, $siteId);
             $summary = $this->mergeChunkResult(
@@ -102,7 +120,10 @@ final class ExecuteWordPressSpoolSessionAction
         }
 
         $report = $this->reportFromSummary($summary);
-        $parentUpdates = ResolveWordPressParentPagesAction::run(array_values($report->createdPageIds));
+        $parentUpdates = ImportTarget::write(
+            $session,
+            static fn (): int => ResolveWordPressParentPagesAction::run(array_values($report->createdPageIds)),
+        );
         $persistedSummary = is_array($session->result_summary) ? $session->result_summary : [];
         $summary = [
             ...$persistedSummary,
@@ -153,6 +174,8 @@ final class ExecuteWordPressSpoolSessionAction
             $session->forceFill(['result_summary' => [...(is_array($session->result_summary) ? $session->result_summary : []), 'rollback_report_missing' => true]])->save();
         }
 
+        // The steps that complete an import write to its pages too: pictures, words, categories and authors.
+        ImportTarget::mustBeOpen($session);
         event(new ImportCompleting($session->refresh()));
 
         // The completing listeners and parent linking above write the imported pages again, so provenance is
@@ -190,6 +213,9 @@ final class ExecuteWordPressSpoolSessionAction
         $previous = is_array($summary['wordpress_field_updates'] ?? null) ? $summary['wordpress_field_updates'] : [];
         $pages = is_array($previous['pages'] ?? null) ? $previous['pages'] : [];
 
+        $written = array_column(array_filter($updates['pages'], static fn (array $page): bool => ($page['updated'] ?? []) !== []), 'page_id');
+        // The completing steps fetch the pictures that the new words name.
+        $summary['updated_page_ids'] = array_values(array_unique([...$this->ids($summary['updated_page_ids'] ?? []), ...$this->ids($written)], SORT_REGULAR));
         $summary['wordpress_field_updates'] = [
             'pages' => [...$pages, ...$updates['pages']],
             'updated_fields' => (is_int($previous['updated_fields'] ?? null) ? $previous['updated_fields'] : 0) + $updates['updated_fields'],
@@ -288,6 +314,27 @@ final class ExecuteWordPressSpoolSessionAction
     }
 
     /**
+     * A retry starts at the first part of the file that did not come over whole, and its old errors no longer count.
+     * Pages that did come over are found by their number on the old site and left as they are.
+     *
+     * @param  array<string, mixed>  $summary
+     * @return array<string, mixed>
+     */
+    private function fromFirstFailure(array $summary): array
+    {
+        $checkpoint = is_array($summary['wordpress_checkpoint'] ?? null) ? $summary['wordpress_checkpoint'] : [];
+
+        if (! is_int($checkpoint['first_failed_chunk_index'] ?? null)) {
+            return $summary;
+        }
+
+        $checkpoint['next_chunk_index'] = $checkpoint['first_failed_chunk_index'];
+        $checkpoint['first_failed_chunk_index'] = null;
+
+        return [...$summary, 'errors' => [], 'structured_errors' => [], 'wordpress_checkpoint' => $checkpoint];
+    }
+
+    /**
      * @param  array<string, mixed>  $summary
      * @param  list<int|string>  $recoveredPageIds
      * @return array<string, mixed>
@@ -323,9 +370,11 @@ final class ExecuteWordPressSpoolSessionAction
             'created_site_domain_ids' => [],
             'errors' => $errors,
             'structured_errors' => $structuredErrors,
+            'notes' => array_values(array_unique([...ImportNotes::from($summary), ...$chunkReport->notes])),
             'wordpress_checkpoint' => [
                 ...$checkpoint,
                 'next_chunk_index' => $nextChunkIndex,
+                'first_failed_chunk_index' => $checkpoint['first_failed_chunk_index'] ?? ($chunkReport->errors === [] ? null : $nextChunkIndex - 1),
                 'total_chunks' => $totalChunks,
                 'active_chunk_index' => null,
             ],
@@ -343,6 +392,8 @@ final class ExecuteWordPressSpoolSessionAction
             pageUrlsCreated: $this->integer($summary['page_urls_created'] ?? null),
             mediaReassigned: $this->integer($summary['media_reassigned'] ?? null),
             structuredErrors: $this->structuredErrors($summary['structured_errors'] ?? null),
+            updatedPageIds: $this->ids($summary['updated_page_ids'] ?? []),
+            notes: ImportNotes::from($summary),
         );
     }
 

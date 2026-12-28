@@ -9,8 +9,9 @@ use Capell\Core\Models\Page;
 use Capell\MigrationAssistant\Actions\AppendImportRollbackModelsAction;
 use Capell\MigrationAssistant\Events\ImportCompleting;
 use Capell\MigrationAssistant\Models\ImportRollbackReport;
+use Capell\MigrationAssistant\Support\ImportTarget;
 use Capell\WordPressImporter\Actions\MapWordPressTaxonomiesAndAuthorsAction;
-use Capell\WordPressImporter\Actions\RecordWordPressImportBaselineAction;
+use Capell\WordPressImporter\Data\WordPressTaxonomyAuthorReportData;
 use Capell\WordPressImporter\Providers\WordPressImporterServiceProvider;
 
 final class MapWordPressTaxonomiesAndAuthorsForCompletingImport
@@ -26,10 +27,9 @@ final class MapWordPressTaxonomiesAndAuthorsForCompletingImport
                 return;
             }
 
-            $pages = Page::query()->withoutGlobalScopes()->whereIn((new Page)->getKeyName(), $ids)->get();
-            $report = MapWordPressTaxonomiesAndAuthorsAction::run($pages);
-            // Registered after the media listener, so the baseline holds the content as stored.
-            RecordWordPressImportBaselineAction::run($pages->fresh() ?? $pages);
+            $report = ImportTarget::write($event->session, static fn (): WordPressTaxonomyAuthorReportData => MapWordPressTaxonomiesAndAuthorsAction::run(
+                Page::query()->withoutGlobalScopes()->whereIn((new Page)->getKeyName(), $ids)->get(),
+            ));
 
             $summary = is_array($event->session->refresh()->result_summary) ? $event->session->result_summary : [];
             $summary['wordpress_taxonomies_and_authors'] = $report->toArray();

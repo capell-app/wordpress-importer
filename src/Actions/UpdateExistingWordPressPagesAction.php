@@ -5,8 +5,15 @@ declare(strict_types=1);
 namespace Capell\WordPressImporter\Actions;
 
 use Capell\Core\Models\Page;
+use Capell\Core\Support\Publishing\PublishSentinel;
+use Capell\MigrationAssistant\Contracts\PageDraftCopier;
 use Capell\MigrationAssistant\Models\ImportSession;
+use Capell\MigrationAssistant\Support\ImporterRights;
+use Capell\MigrationAssistant\Support\ImportTarget;
 use Capell\WordPressImporter\Support\WordPressImportedFields;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Facades\Gate;
+use LogicException;
 use Lorisleiva\Actions\Concerns\AsFake;
 use Lorisleiva\Actions\Concerns\AsObject;
 
@@ -19,7 +26,10 @@ use Lorisleiva\Actions\Concerns\AsObject;
  * state are editorial decisions and a re-import never changes them. Each update is saved as an ordinary page
  * save, so the page revision history holds the previous value.
  *
- * @method static array<string, mixed> run(list<array<string, mixed>> $rows, int $siteId, list<string> $fields, ?ImportSession $session = null)
+ * An import that goes to a draft changes a copy of the page there, and visitors keep reading the page as it is until
+ * the draft is published. A text that is not public on the old site is never put on a page that is public here.
+ *
+ * @method static array<string, mixed> run(list<array<string, mixed>> $rows, int $siteId, list<string> $fields, ImportSession $session)
  */
 final class UpdateExistingWordPressPagesAction
 {
@@ -34,7 +44,7 @@ final class UpdateExistingWordPressPagesAction
      * @param  list<string>  $fields
      * @return array{pages: list<array<string, mixed>>, updated_fields: int, edited_fields: int, unchanged_pages: int}
      */
-    public function handle(array $rows, int $siteId, array $fields, ?ImportSession $session = null): array
+    public function handle(array $rows, int $siteId, array $fields, ImportSession $session): array
     {
         $fields = array_values(array_intersect(WordPressImportedFields::FIELDS, $fields));
         $report = ['pages' => [], 'updated_fields' => 0, 'edited_fields' => 0, 'unchanged_pages' => 0];
@@ -50,17 +60,12 @@ final class UpdateExistingWordPressPagesAction
                 continue;
             }
 
-            $page = Page::query()
-                ->withoutGlobalScopes()
-                ->where('site_id', $siteId)
-                ->where('meta->wordpress->source_identity', $identity)
-                ->where('meta->wordpress->source_key', $sourceKey)
-                ->first();
-            if (! $page instanceof Page) {
+            // One short transaction for each page: the draft must still be open, and stays so until the page is stored.
+            $result = ImportTarget::write($session, fn (): ?array => $this->updateRow($row, $siteId, $identity, $sourceKey, $fields));
+            if ($result === null) {
                 continue;
             }
 
-            $result = $this->updatePage($page, $row, $fields, $session);
             $report['updated_fields'] += count($result['updated']);
             $report['edited_fields'] += count(array_filter($result['skipped'], static fn (string $reason): bool => $reason === 'edited'));
             if ($result['updated'] === [] && $result['skipped'] === []) {
@@ -69,7 +74,7 @@ final class UpdateExistingWordPressPagesAction
                 continue;
             }
 
-            $report['pages'][] = ['page_id' => $page->getKey(), 'source_identity' => $identity, ...$result];
+            $report['pages'][] = ['page_id' => $result['page_id'], 'source_identity' => $identity, 'updated' => $result['updated'], 'skipped' => $result['skipped']];
         }
 
         return $report;
@@ -78,9 +83,34 @@ final class UpdateExistingWordPressPagesAction
     /**
      * @param  array<string, mixed>  $row
      * @param  list<string>  $fields
-     * @return array{updated: list<string>, skipped: array<string, string>}
+     * @return array{page_id: mixed, updated: list<string>, skipped: array<string, string>}|null
      */
-    private function updatePage(Page $page, array $row, array $fields, ?ImportSession $session): array
+    private function updateRow(array $row, int $siteId, string $identity, string $sourceKey, array $fields): ?array
+    {
+        $imported = static fn (Builder $pages): Builder => $pages
+            ->where('site_id', $siteId)
+            ->where('meta->wordpress->source_identity', $identity)
+            ->where('meta->wordpress->source_key', $sourceKey);
+        // The page as this import sees it: the copy in its own draft, else the page itself.
+        $page = $imported(Page::query())->first();
+
+        if ($page instanceof Page) {
+            return $this->updatePage($page, $row, $fields);
+        }
+
+        $elsewhere = ImportTarget::withoutDiscarded($imported(Page::query()->withoutGlobalScopes()))->whereNull('deleted_at')->first();
+
+        return $elsewhere instanceof Page
+            ? ['page_id' => $elsewhere->getKey(), 'updated' => [], 'skipped' => array_fill_keys($fields, 'in_another_draft')]
+            : null;
+    }
+
+    /**
+     * @param  array<string, mixed>  $row
+     * @param  list<string>  $fields
+     * @return array{page_id: mixed, updated: list<string>, skipped: array<string, string>}
+     */
+    private function updatePage(Page $page, array $row, array $fields): array
     {
         $meta = is_array($page->meta) ? $page->meta : [];
         $wordpress = is_array($meta['wordpress'] ?? null) ? $meta['wordpress'] : [];
@@ -112,35 +142,80 @@ final class UpdateExistingWordPressPagesAction
             }
 
             $incoming[$field] = $value;
-            $sourceHashes[$field] = $incomingHash;
             $updated[] = $field;
         }
 
         if ($incoming === []) {
-            return ['updated' => [], 'skipped' => $skipped];
+            return ['page_id' => $page->getKey(), 'updated' => [], 'skipped' => $skipped];
         }
 
-        $this->apply($page, $incoming);
+        $refused = $this->refusal($page, $row);
+        $target = $refused === null ? $this->draftOf($page) : null;
+
+        if (! $target instanceof Page) {
+            return ['page_id' => $page->getKey(), 'updated' => [], 'skipped' => [...$skipped, ...array_fill_keys($updated, $refused ?? 'in_another_draft')]];
+        }
+
+        $this->apply($target, $incoming);
+
+        $meta = is_array($target->refresh()->meta) ? $target->meta : [];
+        $wordpress = is_array($meta['wordpress'] ?? null) ? $meta['wordpress'] : [];
 
         if (array_key_exists('content', $incoming)) {
-            // New content may point at images still on the old site; fetch them as the first import did.
-            $meta = is_array($page->refresh()->meta) ? $page->meta : [];
-            $wordpress = is_array($meta['wordpress'] ?? null) ? $meta['wordpress'] : [];
+            // New content may point at images still on the old site; the last step of the import fetches them.
             $wordpress['attachments'] = is_array($row['attachments'] ?? null) ? $row['attachments'] : [];
             $wordpress['media_urls'] = is_array($row['media_urls'] ?? null) ? $row['media_urls'] : [];
-            $meta['wordpress'] = $wordpress;
-            $page->forceFill(['meta' => $meta])->saveQuietly();
-            ImportWordPressMediaForPagesAction::run([$page->refresh()], $session);
         }
 
-        $meta = is_array($page->refresh()->meta) ? $page->meta : [];
-        $wordpress = is_array($meta['wordpress'] ?? null) ? $meta['wordpress'] : [];
-        $wordpress['field_hashes'] = $sourceHashes;
-        $wordpress['stored_hashes'] = WordPressImportedFields::hashes($page);
-        $meta['wordpress'] = $wordpress;
-        $page->forceFill(['meta' => $meta])->saveQuietly();
+        $now = WordPressImportedFields::hashes($target);
 
-        return ['updated' => $updated, 'skipped' => $skipped];
+        // Only what this import wrote. The record of a field that an editor changed has to keep saying so.
+        foreach ($incoming as $field => $value) {
+            $sourceHashes[$field] = hash('sha256', $value);
+            $storedHashes[$field] = $now[$field];
+        }
+
+        $wordpress['field_hashes'] = $sourceHashes;
+        $wordpress['stored_hashes'] = $storedHashes;
+        $meta['wordpress'] = $wordpress;
+        $target->forceFill(['meta' => $meta])->saveQuietly();
+
+        return ['page_id' => $target->getKey(), 'updated' => $updated, 'skipped' => $skipped];
+    }
+
+    /**
+     * Why the new words may not go on this page, or null when they may.
+     *
+     * @param  array<string, mixed>  $row
+     */
+    private function refusal(Page $page, array $row): ?string
+    {
+        // The post was taken back, or got a password, on the old site after it came here.
+        if (($row['post_status'] ?? null) !== 'publish' && ! PublishSentinel::isDraftValue($page->visible_from)) {
+            return 'not_public';
+        }
+
+        if (! Gate::allows('update', $page)) {
+            return 'not_allowed';
+        }
+
+        return ! PublishSentinel::isDraftValue($page->visible_from) && resolve(ImporterRights::class)->needsReview($page)
+            ? 'needs_review'
+            : null;
+    }
+
+    /** The page to write to: the copy in the draft that this import goes to, or null when another draft holds one. */
+    private function draftOf(Page $page): ?Page
+    {
+        if (! app()->bound(PageDraftCopier::class)) {
+            return $page;
+        }
+
+        try {
+            return resolve(PageDraftCopier::class)->copyFor($page) ?? $page;
+        } catch (LogicException) {
+            return null;
+        }
     }
 
     /**

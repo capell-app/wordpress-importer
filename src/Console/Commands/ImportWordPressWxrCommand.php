@@ -5,15 +5,21 @@ declare(strict_types=1);
 namespace Capell\WordPressImporter\Console\Commands;
 
 use Capell\Core\Models\Site;
+use Capell\MigrationAssistant\Actions\Imports\DescribeImportDestinationAction;
 use Capell\MigrationAssistant\Data\ExternalPageImportTargetData;
+use Capell\MigrationAssistant\Enums\ImportSessionStatus;
+use Capell\MigrationAssistant\Exceptions\ImportExecutionAuthorizationException;
+use Capell\MigrationAssistant\Support\ImportNotes;
 use Capell\WordPressImporter\Actions\BuildWordPressImportPreviewAction;
 use Capell\WordPressImporter\Actions\ExecuteWordPressWxrImportAction;
 use Capell\WordPressImporter\Support\WordPressImportedFields;
+use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Console\Command;
 use Illuminate\Contracts\Auth\Authenticatable;
 use Override;
 use RuntimeException;
 use Symfony\Component\Console\Command\Command as SymfonyCommand;
+use Symfony\Component\Console\Formatter\OutputFormatter;
 
 final class ImportWordPressWxrCommand extends Command
 {
@@ -45,7 +51,14 @@ final class ImportWordPressWxrCommand extends Command
         }
 
         if ((bool) $this->option('execute')) {
-            return $this->executeImport($path);
+            try {
+                return $this->executeImport($path);
+            } catch (AuthorizationException|ImportExecutionAuthorizationException $exception) {
+                // A refusal is an answer, not a fault: it needs its reason and no stack trace.
+                $this->components->error(OutputFormatter::escape($exception->getMessage()));
+
+                return SymfonyCommand::FAILURE;
+            }
         }
 
         $importPreview = BuildWordPressImportPreviewAction::run($path);
@@ -110,6 +123,9 @@ final class ImportWordPressWxrCommand extends Command
         );
 
         $isSuccess = $result->report->errors === [];
+        $notes = ImportNotes::from($result->session->result_summary);
+        // Only a finished import has put its pages somewhere.
+        $destination = $result->session->status === ImportSessionStatus::Completed ? DescribeImportDestinationAction::run($result->session) : null;
 
         if ((bool) $this->option('json')) {
             $this->output->writeln(json_encode([
@@ -121,7 +137,9 @@ final class ImportWordPressWxrCommand extends Command
                     'pages_created' => $result->report->pagesCreated,
                     'page_urls_created' => $result->report->pageUrlsCreated,
                     'errors' => $result->report->errors,
+                    'notes' => $notes,
                 ],
+                'destination' => $destination?->toArray(),
             ], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
 
             return $isSuccess ? SymfonyCommand::SUCCESS : SymfonyCommand::FAILURE;
@@ -133,6 +151,18 @@ final class ImportWordPressWxrCommand extends Command
             'session' => $this->stringableKey($result->session->getKey()),
         ]);
         $this->components->info(is_string($summary) ? $summary : '');
+
+        if ($destination !== null) {
+            $this->components->info(OutputFormatter::escape($destination->message));
+
+            if ($destination->url !== null) {
+                $this->line('  ' . OutputFormatter::escape(sprintf('%s: %s', $destination->urlLabel ?? '', $destination->url)));
+            }
+        }
+
+        foreach ($notes as $note) {
+            $this->components->warn(OutputFormatter::escape($note));
+        }
 
         foreach ($result->report->errors as $error) {
             $this->components->error($error);

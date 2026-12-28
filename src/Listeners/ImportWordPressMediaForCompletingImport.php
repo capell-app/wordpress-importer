@@ -20,15 +20,15 @@ final class ImportWordPressMediaForCompletingImport
             return;
         }
 
-        $createdPageIds = $this->createdPageIds($event);
+        $pageIds = [...$this->pageIds($event, 'created_page_ids'), ...$this->pageIds($event, 'updated_page_ids')];
 
-        if ($createdPageIds === []) {
+        if ($pageIds === []) {
             return;
         }
 
         $pages = Page::query()
             ->withoutGlobalScopes()
-            ->whereIn((new Page)->getKeyName(), $createdPageIds)
+            ->whereIn((new Page)->getKeyName(), $pageIds)
             ->get();
 
         ImportWordPressMediaForPagesAction::run($pages, $event->session);
@@ -37,17 +37,17 @@ final class ImportWordPressMediaForCompletingImport
     /**
      * @return list<int|string>
      */
-    private function createdPageIds(ImportCompleting $event): array
+    private function pageIds(ImportCompleting $event, string $key): array
     {
         $summary = is_array($event->session->result_summary) ? $event->session->result_summary : [];
-        $createdPageIds = $summary['created_page_ids'] ?? [];
+        $pageIds = $summary[$key] ?? [];
 
-        if (! is_array($createdPageIds)) {
+        if (! is_array($pageIds)) {
             return [];
         }
 
         return array_values(array_filter(
-            $createdPageIds,
+            $pageIds,
             static fn (mixed $pageId): bool => is_int($pageId) || (is_string($pageId) && trim($pageId) !== ''),
         ));
     }

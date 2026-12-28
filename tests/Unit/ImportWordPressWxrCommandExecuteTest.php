@@ -2,12 +2,16 @@
 
 declare(strict_types=1);
 
+use Capell\Admin\Enums\CapellPermission;
 use Capell\Core\Contracts\Security\ResolvesHostAddresses;
+use Capell\Core\Exceptions\PageTreeBusyException;
 use Capell\Core\Models\Blueprint;
 use Capell\Core\Models\Layout;
+use Capell\Core\Models\Media;
 use Capell\Core\Models\Page;
 use Capell\Core\Models\PageUrl;
 use Capell\Core\Models\Site;
+use Capell\Core\Support\Publishing\PublishSentinel;
 use Capell\MigrationAssistant\Actions\RetryImportSessionAction;
 use Capell\MigrationAssistant\Data\ExternalPageImportTargetData;
 use Capell\MigrationAssistant\Enums\ImportSessionStatus;
@@ -22,8 +26,10 @@ use Capell\MigrationAssistant\Support\ImportSessionExecutorRegistry;
 use Capell\Tests\Fixtures\Models\User;
 use Capell\UrlManager\Models\RedirectRule;
 use Capell\WordPressImporter\Actions\ExecuteWordPressWxrImportAction;
+use Capell\WordPressImporter\Support\WordPressImportedFields;
 use Capell\WordPressImporter\Tests\Fixtures\StaticWordPressMediaHostResolver;
 use GuzzleHttp\Promise\PromiseInterface;
+use Illuminate\Http\Client\Factory;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
@@ -32,7 +38,9 @@ use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
+use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
+use Spatie\Permission\PermissionRegistrar;
 
 beforeEach(function (): void {
     Notification::fake();
@@ -122,6 +130,7 @@ XML);
 
     expect($exitCode)->toBe(0)
         ->and(data_get($output, 'report.pages_created'))->toBe(1)
+        ->and(data_get($output, 'destination.message'))->toBeString()->not->toBeEmpty()
         ->and(PageUrl::query()->where('pageable_id', $page->getKey())->where('url', '/executable-wp-page')->exists())->toBeTrue()
         ->and($redirectRule->target_url)->toBe('/executable-wp-page')
         ->and($session->status)->toBe(ImportSessionStatus::Completed)
@@ -296,6 +305,146 @@ XML);
     expect($session->refresh()->status)->toBe(ImportSessionStatus::Completed)
         ->and(data_get($session->result_summary, 'wordpress_media.imported_count'))->toBe(1)
         ->and(Page::query()->withoutGlobalScopes()->where('name', 'Resume page')->count())->toBe(1);
+});
+
+it('keeps the old address of a public post whose page arrives as a draft for somebody who may not publish', function (): void {
+    // Bug caught: every draft was passed over, and nothing made the redirect on the day somebody published the page.
+    config(['permission.teams' => true]);
+    resolve(PermissionRegistrar::class)->teams = true;
+    $site = Site::factory()->create();
+    foreach (['ViewAny:Page', 'View:Page', 'Create:Page', 'Update:Page', CapellPermission::PublishPage->name()] as $right) {
+        Permission::findOrCreate($right, 'web');
+    }
+    $role = Role::findOrCreate('page-writer', 'web');
+    $role->syncPermissions(['ViewAny:Page', 'View:Page', 'Create:Page', 'Update:Page']);
+    $writer = User::factory()->createOne();
+    $writer->assignRoleForSite($site, $role);
+    resolve(PermissionRegistrar::class)->forgetCachedPermissions();
+    resolve(PermissionRegistrar::class)->setPermissionsTeamId($site->id);
+    $this->actingAs($writer->refresh());
+    $target = wordpressImportTarget($site, Layout::factory()->create(), Blueprint::factory()->page()->create());
+    $post = static fn (int $id, string $name, string $status): string => <<<XML
+        <item>
+            <title>{$name}</title><link>https://example.test/old/{$id}/</link>
+            <wp:post_id>{$id}</wp:post_id><wp:post_name>new-{$id}</wp:post_name><wp:post_type>post</wp:post_type><wp:status>{$status}</wp:status><wp:post_date>2026-05-01 12:00:00</wp:post_date>
+        </item>
+        XML;
+    $path = tempnam(sys_get_temp_dir(), 'capell-wxr-draft-address-');
+    file_put_contents($path, '<?xml version="1.0" encoding="UTF-8" ?><rss version="2.0" xmlns:wp="http://wordpress.org/export/1.2/"><channel><title>Old site</title><wp:wxr_version>1.2</wp:wxr_version><wp:base_blog_url>https://example.test</wp:base_blog_url>'
+        . $post(61, 'Public post', 'publish') . $post(62, 'Private post', 'private') . $post(63, 'Draft post', 'draft') . '</channel></rss>');
+
+    // Redirects are never written inside a transaction, and RefreshDatabase holds the test in one.
+    DB::commit();
+
+    try {
+        $session = ExecuteWordPressWxrImportAction::run($path, $target)->session->refresh();
+    } finally {
+        DB::beginTransaction();
+        unlink($path);
+    }
+
+    $page = Page::query()->withoutGlobalScopes()->where('name', 'Public post')->firstOrFail();
+
+    expect($session->status)->toBe(ImportSessionStatus::Completed)
+        ->and(PublishSentinel::isDraftValue($page->visible_from))->toBeTrue()
+        ->and(data_get($session->result_summary, 'wordpress_permalink_redirects.created'))->toBe(1)
+        ->and(RedirectRule::query()->where('source_url', '/old/61')->firstOrFail()->target_url)->toBe('/public-post')
+        // Nobody outside could open these on the old site.
+        ->and(RedirectRule::query()->whereIn('source_url', ['/old/62', '/old/63'])->exists())->toBeFalse();
+});
+
+function wordpressHoursExport(string $title, string $words, string $excerpt): string
+{
+    return <<<XML
+        <?xml version="1.0" encoding="UTF-8" ?>
+        <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:excerpt="http://wordpress.org/export/1.2/excerpt/" xmlns:wp="http://wordpress.org/export/1.2/">
+            <channel>
+                <title>Old site</title><wp:wxr_version>1.2</wp:wxr_version><wp:base_blog_url>https://example.test</wp:base_blog_url>
+                <item>
+                    <title>{$title}</title>
+                    <content:encoded><![CDATA[{$words} <img src="https://example.test/uploads/hours.png">]]></content:encoded>
+                    <excerpt:encoded><![CDATA[{$excerpt}]]></excerpt:encoded>
+                    <wp:post_id>71</wp:post_id><wp:post_name>hours</wp:post_name><wp:post_type>post</wp:post_type><wp:status>publish</wp:status>
+                </item>
+                <item>
+                    <title>Picture</title><wp:post_id>72</wp:post_id><wp:post_type>attachment</wp:post_type><wp:post_parent>71</wp:post_parent>
+                    <wp:attachment_url>https://example.test/uploads/hours.png</wp:attachment_url>
+                </item>
+            </channel>
+        </rss>
+        XML;
+}
+
+/** @param  list<string>  $updateFields */
+function wordpressHoursImport(ExternalPageImportTargetData $target, string $export, array $updateFields = []): ImportSession
+{
+    $path = tempnam(sys_get_temp_dir(), 'capell-wxr-hours-');
+    file_put_contents($path, $export);
+
+    try {
+        ExecuteWordPressWxrImportAction::run($path, $target, null, $updateFields);
+    } catch (RuntimeException) {
+        // The session says why.
+    } finally {
+        unlink($path);
+    }
+
+    return ImportSession::query()->latest('id')->firstOrFail();
+}
+
+it('never takes words an owner wrote before a retry for imported ones', function (string $field): void {
+    // Bug caught: the retry recorded the owner's words as the import's, so the next --update-fields replaced them.
+    $requests = 0;
+    Http::swap(new Factory);
+    Http::fake(function () use (&$requests): PromiseInterface {
+        return ++$requests === 1 ? Http::response('', 503) : Http::response(wordpressTestImageBytes(), 200, ['Content-Type' => 'image/png']);
+    });
+    $target = wordpressImportTarget(Site::factory()->create(), Layout::factory()->create(), Blueprint::factory()->page()->create());
+    $session = wordpressHoursImport($target, wordpressHoursExport('Hours', '<p>Open on Mondays.</p>', 'Mondays'));
+    expect($session->status)->toBe(ImportSessionStatus::Failed);
+
+    $page = Page::query()->withoutGlobalScopes()->where('site_id', $target->siteId)->sole();
+    match ($field) {
+        'title' => $page->forceFill(['name' => 'Written by the owner'])->save(),
+        'content' => $page->translations()->sole()->forceFill(['content' => '<p>Written by the owner</p>'])->save(),
+        default => $page->forceFill(['meta' => [...(array) $page->meta, 'excerpt' => 'Written by the owner']])->save(),
+    };
+
+    RetryImportSessionAction::run($session);
+    expect($session->refresh()->status)->toBe(ImportSessionStatus::Completed, (string) $session->failure_reason);
+
+    $update = wordpressHoursImport($target, wordpressHoursExport('Hours now', '<p>Open on Fridays.</p>', 'Fridays'), ['title', 'content', 'excerpt']);
+    $stored = WordPressImportedFields::current($page->refresh());
+    $expected = ['title' => 'Hours now', 'content' => 'Open on Fridays.', 'excerpt' => 'Fridays', $field => 'Written by the owner'];
+
+    expect($update->status)->toBe(ImportSessionStatus::Completed, (string) $update->failure_reason)
+        ->and(data_get($update->result_summary, 'wordpress_field_updates.pages.0.skipped'))->toBe([$field => 'edited'])
+        ->and($stored['title'])->toBe($expected['title'])
+        ->and($stored['content'])->toContain($expected['content'])
+        ->and($stored['excerpt'])->toBe($expected['excerpt']);
+})->with(['title', 'content', 'excerpt']);
+
+it('does not count a busy page tree as a try of the picture', function (): void {
+    // Bug caught: a picture that was fetched was named as one that did not come over.
+    Http::swap(new Factory);
+    Http::fake(['*' => Http::response(wordpressTestImageBytes(), 200, ['Content-Type' => 'image/png'])]);
+    $busy = true;
+    Media::creating(static function () use (&$busy): void {
+        throw_if($busy, PageTreeBusyException::class);
+    });
+    $target = wordpressImportTarget(Site::factory()->create(), Layout::factory()->create(), Blueprint::factory()->page()->create());
+    $session = wordpressHoursImport($target, wordpressHoursExport('Hours', '<p>Open on Mondays.</p>', 'Mondays'));
+
+    foreach (['first try', 'second try'] as $try) {
+        expect($session->status)->toBe(ImportSessionStatus::Failed, $try)
+            ->and(data_get($session->result_summary, 'wordpress_media.failed_urls', []))->toBe([]);
+        $busy = $try === 'first try';
+        rescue(static fn () => RetryImportSessionAction::run($session), report: false);
+        $session->refresh();
+    }
+
+    expect($session->status)->toBe(ImportSessionStatus::Completed, (string) $session->failure_reason)
+        ->and(data_get($session->result_summary, 'wordpress_media.imported_count'))->toBe(1);
 });
 
 function wordpressImportTarget(Site $site, Layout $layout, Blueprint $blueprint): ExternalPageImportTargetData

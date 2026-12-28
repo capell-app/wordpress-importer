@@ -15,6 +15,7 @@ return [
         'path_required' => 'A WordPress WXR export path is required.',
         'path_missing' => 'WordPress export [:path] could not be found.',
         'option_required' => 'The :option option is required when executing a WordPress WXR import.',
+        'files_left_out' => 'These files did not come over, because they are no pictures or the old site does not give them: :files. The pages still link to the old site for them. Upload them here, then change the links.',
         'invalid_wxr' => 'WordPress export [:path] is not a readable WXR XML export.',
         'target_label' => 'WordPress WXR import',
         'read_summary' => 'WordPress rows read from :filename: :count.',

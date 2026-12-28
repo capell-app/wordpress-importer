@@ -517,7 +517,7 @@ it('executes a WordPress WXR preview through migration-assistant into a page ses
         </item>
         <item>
             <title>Executable WP child page</title>
-            <link>https://example.test/executable-wp-child-page/</link>
+            <link>https://example.test/executable-wp-page/executable-wp-child-page/</link>
             <content:encoded><![CDATA[<p>Executable child body</p>]]></content:encoded>
             <wp:post_id>142</wp:post_id>
             <wp:post_name>executable-wp-child-page</wp:post_name>
@@ -575,6 +575,7 @@ XML);
     $firstImportedMedia = wxrArrayValue($importedMedia, 0);
     $redirectRows = wxrArrayValue($redirectReport, 'redirects');
     $firstRedirect = wxrArrayValue($redirectRows, 0);
+    $childRedirect = wxrArrayValue($redirectRows, 1);
 
     expect($result->report->errors)->toBe([])
         ->and($result->session->status)->toBe(ImportSessionStatus::Completed)
@@ -590,12 +591,13 @@ XML);
         ->and($parentPage->getMedia('wordpress-import'))->toHaveCount(1)
         ->and(wxrIntValue($childPage->getAttribute('parent_id')))->toBe(wxrIntValue($parentPage->getKey()))
         ->and(PageUrl::query()->where('url', '/executable-wp-page')->exists())->toBeTrue()
-        ->and(PageUrl::query()->where('url', '/executable-wp-child-page')->exists())->toBeTrue()
+        ->and(PageUrl::query()->where('url', '/executable-wp-page/executable-wp-child-page')->exists())->toBeTrue()
         ->and($redirectRule->target_url)->toBe('/executable-wp-page')
         ->and($redirectReport['created'] ?? null)->toBe(1)
         ->and($redirectReport['skipped'] ?? null)->toBe(1)
         ->and($firstRedirect['old_url'] ?? null)->toBe('https://example.test/legacy-executable-page/')
         ->and($firstRedirect['redirect_rule_id'] ?? null)->toBe($redirectRule->getKey())
+        ->and($childRedirect['reason'] ?? null)->toBe('same_target_path')
         ->and($rollbackRedirectReport['created'] ?? null)->toBe(1)
         ->and($rollbackCreatedModels)->toContain([
             'class' => RedirectRule::class,
@@ -607,7 +609,21 @@ XML);
     $rollback = ExecuteImportRollbackAction::run($rollbackReport->refresh(), actor: $actor);
 
     expect($rollback->rejected)->toBeFalse(json_encode($rollback->toArray(), JSON_THROW_ON_ERROR));
-    expect(RedirectRule::query()->whereKey($redirectRule->getKey())->exists())->toBeFalse();
+    // A redirect has no bin, so it stays, and the same import uses it again.
+    expect(RedirectRule::query()->whereKey($redirectRule->getKey())->exists())->toBeTrue()
+        ->and($rollback->stays['wordpress_redirect'] ?? null)->toBe(1);
+    $restored = Page::query()->withoutGlobalScopes()->onlyTrashed()->whereKey($parentPage->getKey())->sole();
+    $restored->restore();
+    DB::commit();
+    try {
+        $repeated = CreateWordPressPermalinkRedirectsAction::run([$restored]);
+    } finally {
+        DB::beginTransaction();
+    }
+
+    expect($repeated->created)->toBe(0)
+        ->and($repeated->redirects[0]['redirect_rule_id'] ?? null)->toBe($redirectRule->getKey())
+        ->and(RedirectRule::query()->where('source_url', '/legacy-executable-page')->count())->toBe(1);
 });
 
 it('rejects a WordPress WXR import target outside the actor site scope', function (): void {

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Capell\WordPressImporter\Providers;
 
+use Capell\Core\Events\Capabilities\PublishingWorkspaceTransitioned;
 use Capell\Core\Support\Packages\AbstractPackageServiceProvider;
 use Capell\MigrationAssistant\Events\ImportCompleting;
 use Capell\MigrationAssistant\Support\ImportSessionExecutorRegistry;
@@ -11,6 +12,7 @@ use Capell\MigrationAssistant\Support\ImportSourceRegistry;
 use Capell\WordPressImporter\Console\Commands\ImportWordPressWxrCommand;
 use Capell\WordPressImporter\Contracts\WordPressMediaHostResolver;
 use Capell\WordPressImporter\Listeners\CreateWordPressRedirectsForCompletingImport;
+use Capell\WordPressImporter\Listeners\CreateWordPressRedirectsForPublishedWorkspace;
 use Capell\WordPressImporter\Listeners\ImportWordPressMediaForCompletingImport;
 use Capell\WordPressImporter\Listeners\MapWordPressTaxonomiesAndAuthorsForCompletingImport;
 use Capell\WordPressImporter\Models\WordPressImportedTaxonomy;
@@ -63,6 +65,7 @@ final class WordPressImporterServiceProvider extends AbstractPackageServiceProvi
     {
         Event::listen(ImportCompleting::class, [ImportWordPressMediaForCompletingImport::class, 'handle']);
         Event::listen(ImportCompleting::class, [CreateWordPressRedirectsForCompletingImport::class, 'handle']);
+        Event::listen(PublishingWorkspaceTransitioned::class, [CreateWordPressRedirectsForPublishedWorkspace::class, 'handle']);
         Event::listen(ImportCompleting::class, [MapWordPressTaxonomiesAndAuthorsForCompletingImport::class, 'handle']);
 
         // Taxonomies and terms this importer creates must be removable by the signed rollback report.

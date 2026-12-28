@@ -7,6 +7,7 @@ namespace Capell\WordPressImporter\Actions;
 use Capell\Core\Facades\CapellCore;
 use Capell\Core\Models\Page;
 use Capell\Core\Models\PageUrl;
+use Capell\Core\Support\Publishing\PublishSentinel;
 use Capell\Core\Support\TableName;
 use Capell\WordPressImporter\Bridges\UrlManager\WordPressUrlManagerRedirectBridge;
 use Capell\WordPressImporter\Data\WordPressPermalinkRedirectReportData;
@@ -51,6 +52,14 @@ final class CreateWordPressPermalinkRedirectsAction
 
             $oldPermalink = $this->oldPermalink($page);
             $targetUrl = $this->targetUrl($page);
+            if (PublishSentinel::isDraftValue($page->visible_from) && ! $this->wasPublicOnTheOldSite($page)) {
+                // Nobody outside could open it on the old site either, so there is nobody to lead here.
+                $skipped++;
+                $redirects[] = $this->row($page, $oldPermalink, $targetUrl, 'skipped', 'not_published');
+
+                continue;
+            }
+
             if ($oldPermalink === null) {
                 $skipped++;
                 $redirects[] = $this->row($page, null, $targetUrl, 'skipped', 'missing_old_permalink');
@@ -80,6 +89,7 @@ final class CreateWordPressPermalinkRedirectsAction
 
                 continue;
             }
+
             $redirectRuleId = $this->modelKey($redirectRule);
             $wasCreated = (bool) $redirectRule->wasRecentlyCreated;
 
@@ -118,7 +128,23 @@ final class CreateWordPressPermalinkRedirectsAction
         $wordpress = is_array($meta['wordpress'] ?? null) ? $meta['wordpress'] : [];
         $oldPermalink = $wordpress['old_permalink'] ?? $wordpress['link'] ?? null;
 
-        return is_string($oldPermalink) && trim($oldPermalink) !== '' ? trim($oldPermalink) : null;
+        if (! is_string($oldPermalink) || trim($oldPermalink) === '') {
+            return null;
+        }
+
+        // An address such as "/?p=12" has no path of its own: a redirect from it would take the home page away.
+        return trim((string) parse_url(trim($oldPermalink), PHP_URL_PATH), '/') === '' ? null : trim($oldPermalink);
+    }
+
+    /**
+     * A post that visitors could read on the old site keeps its old address, also while its page waits here as a draft
+     * for somebody who may publish: the redirect is there on the day the page goes live.
+     */
+    private function wasPublicOnTheOldSite(Page $page): bool
+    {
+        $status = is_array($page->meta) ? ($page->meta['status'] ?? null) : null;
+
+        return is_string($status) && strtolower(trim($status)) === 'publish';
     }
 
     private function targetUrl(Page $page): ?string

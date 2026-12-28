@@ -10,8 +10,11 @@ use Lorisleiva\Actions\Concerns\AsFake;
 use Lorisleiva\Actions\Concerns\AsObject;
 
 /**
- * Records what each imported page held when the import finished, so a later re-import can tell a field an
- * editor changed from one that is still as imported.
+ * Records what the import stored on each new page, so a later re-import can tell a field an editor changed from one
+ * that is still as imported.
+ *
+ * Only in the transaction that creates the page. Once others can open the page, its words may be theirs, and recorded
+ * here they would be replaced by the next import. A page without a record is never updated.
  *
  * @method static int run(iterable<array-key, mixed> $pages)
  */

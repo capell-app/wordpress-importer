@@ -6,6 +6,7 @@ namespace Capell\WordPressImporter\Actions;
 
 use Capell\Core\Models\Page;
 use Capell\MigrationAssistant\Models\ImportSession;
+use Capell\MigrationAssistant\Support\ImportTarget;
 use Illuminate\Database\Eloquent\Builder;
 use Lorisleiva\Actions\Concerns\AsFake;
 use Lorisleiva\Actions\Concerns\AsObject;
@@ -36,14 +37,14 @@ final class ResolveWordPressImportedPageIdsAction
             return [];
         }
 
-        return array_values(Page::query()
-            ->withoutGlobalScopes()
+        // A copy of the same page in somebody else's draft carries the same details, and is not this import's to write.
+        return ImportTarget::within($session, static fn (): array => array_values(Page::query()
             ->whereIn('meta->wordpress->source_identity', $sourceIdentities)
             ->where('meta->wordpress->import_session_uuid', $session->uuid)
             ->when($siteId !== null, fn (Builder $builder): Builder => $builder->where('site_id', $siteId))
             ->pluck((new Page)->getKeyName())
             ->filter(static fn (mixed $pageId): bool => is_int($pageId) || is_string($pageId))
             ->values()
-            ->all());
+            ->all()));
     }
 }

@@ -159,7 +159,7 @@ it('reads author emails, term slugs and unsupported blocks from the export', fun
         ->and($row['field_hashes'])->toHaveKeys(['title', 'content', 'excerpt']);
 });
 
-it('maps categories, tags and authors, never creates users and rolls the terms back', function (): void {
+it('maps categories, tags and authors, never creates users, and an undo leaves the categories', function (): void {
     $writer = User::factory()->create(['email' => 'writer@example.test']);
     $usersBefore = User::query()->count();
 
@@ -179,9 +179,11 @@ it('maps categories, tags and authors, never creates users and rolls the terms b
     $rollback = wordpressFidelityRollback($session, $this->authenticatedUser());
 
     expect($rollback->rejected)->toBeFalse(json_encode($rollback->toArray(), JSON_THROW_ON_ERROR))
-        ->and(collect($rollback->skipped)->where('type', '!=', 'page')->all())->toBe([])
-        ->and(Term::query()->count())->toBe(0)
-        ->and(Taxonomy::query()->where('site_id', $this->site->getKey())->exists())->toBeFalse();
+        // A category has no bin, so it stays, and a page comes back from the bin with it.
+        ->and($rollback->skipped)->toBe([])
+        ->and($rollback->stays)->toEqualCanonicalizing(['wordpress_taxonomy' => 2, 'wordpress_term' => 2])
+        ->and(Page::query()->withoutGlobalScopes()->onlyTrashed()->whereKey($page->getKey())->sole()->restore())->toBeTrue()
+        ->and($page->refresh()->terms()->pluck('slug')->sort()->values()->all())->toBe(['field-notes', 'travel']);
 });
 
 it('reuses an existing taxonomy and term instead of duplicating them', function (): void {
@@ -203,39 +205,6 @@ function wordpressFidelityRollback(ImportSession $session, User $actor): Rollbac
 
     return ExecuteImportRollbackAction::run(ImportRollbackReport::query()->where('import_session_id', $session->getKey())->latest('id')->firstOrFail(), actor: $actor);
 }
-
-it('rolls back exactly the terms an import created inside an existing taxonomy', function (): void {
-    $taxonomy = Taxonomy::query()->create(['site_id' => $this->site->getKey(), 'key' => 'category', 'name' => 'Topics', 'hierarchical' => true, 'position' => 0]);
-    $kept = Term::query()->create(['taxonomy_id' => $taxonomy->getKey(), 'slug' => 'archive', 'name' => 'Archive', 'position' => 0]);
-    $other = Term::query()->create(['taxonomy_id' => $taxonomy->getKey(), 'slug' => 'unrelated', 'name' => 'Unrelated', 'position' => 1]);
-
-    $session = wordpressFidelityImport(wordpressFidelityExport(), $this->site, $this->layout, $this->type);
-    expect(Term::query()->where('slug', 'field-notes')->firstOrFail()->taxonomy_id)->toBe($taxonomy->getKey());
-
-    $rollback = wordpressFidelityRollback($session, $this->authenticatedUser());
-
-    expect($rollback->rejected)->toBeFalse(json_encode($rollback->toArray(), JSON_THROW_ON_ERROR))
-        ->and(collect($rollback->skipped)->where('type', '!=', 'page')->all())->toBe([])
-        ->and(Term::query()->where('slug', 'field-notes')->exists())->toBeFalse()
-        ->and(Term::query()->where('slug', 'travel')->exists())->toBeFalse()
-        ->and(Taxonomy::query()->where('key', 'tag')->exists())->toBeFalse()
-        ->and(Term::query()->whereKey([$kept->getKey(), $other->getKey()])->count())->toBe(2)
-        ->and(Taxonomy::query()->whereKey($taxonomy->getKey())->exists())->toBeTrue();
-});
-
-it('keeps a term and its taxonomy when a page outside the import still uses the term', function (): void {
-    $session = wordpressFidelityImport(wordpressFidelityExport(), $this->site, $this->layout, $this->type);
-    $term = Term::query()->where('slug', 'travel')->firstOrFail();
-    $editorPage = Page::factory()->create(['site_id' => $this->site->getKey()]);
-    $term->pages()->attach($editorPage->getKey(), ['position' => 0]);
-
-    $rollback = wordpressFidelityRollback($session, $this->authenticatedUser());
-
-    expect(Term::query()->whereKey($term->getKey())->exists())->toBeTrue()
-        ->and(Taxonomy::query()->whereKey($term->taxonomy_id)->exists())->toBeTrue()
-        ->and($term->pages()->whereKey($editorPage->getKey())->exists())->toBeTrue()
-        ->and(collect($rollback->skipped)->pluck('reason')->all())->toContain('delete_failed');
-});
 
 it('updates only the fields an editor has not changed and reports the ones they have', function (): void {
     wordpressFidelityImport(wordpressFidelityExport(), $this->site, $this->layout, $this->type);
@@ -303,9 +272,11 @@ it('rejects unknown update fields at the command', function (): void {
     expect(Page::query()->withoutGlobalScopes()->where('site_id', $this->site->getKey())->exists())->toBeFalse();
 });
 
-it('creates one address per imported page and a rollback leaves no imported pages or addresses behind', function (): void {
+it('creates one address per imported page, and an undo frees it for the same import', function (): void {
     $session = wordpressFidelityImport(wordpressFidelityExport(), $this->site, $this->layout, $this->type);
     $pageIds = Page::query()->withoutGlobalScopes()->where('meta->wordpress->import_session_uuid', $session->uuid)->pluck('id')->all();
+    $categories = static fn (): array => [Taxonomy::query()->pluck('id')->all(), Term::query()->pluck('id')->all()];
+    $imported = $categories();
 
     expect($pageIds)->toHaveCount(2)
         ->and(DB::table('page_urls')->whereIn('pageable_id', $pageIds)->where('pageable_type', 'page')->count())->toBe(2)
@@ -323,6 +294,24 @@ it('creates one address per imported page and a rollback leaves no imported page
         ->and(DB::table('page_urls')->whereIn('pageable_id', $pageIds)->where('pageable_type', 'page')->whereNull('deleted_at')->count())->toBe(0)
         ->and($resolves('/fidelity-page'))->toBeFalse()
         ->and($resolves('/ghost-authored'))->toBeFalse();
+
+    // Pages in the bin after an undo do not count as imported already. The categories that stayed are used again.
+    wordpressFidelityImport(wordpressFidelityExport(), $this->site, $this->layout, $this->type);
+
+    expect($resolves('/fidelity-page'))->toBeTrue()
+        ->and($categories())->toBe($imported)
+        ->and(wordpressFidelityPage('Fidelity page')->terms()->pluck('slug')->sort()->values()->all())->toBe(['field-notes', 'travel'])
+        ->and(Page::query()->withoutGlobalScopes()->onlyTrashed()->whereIn('id', $pageIds)->count())->toBe(2)
+        ->and(Page::query()->where('name', 'Fidelity page')->sole()->getKey())->not->toBeIn($pageIds);
+});
+
+it('does not import a page again that a person put in the bin', function (): void {
+    wordpressFidelityImport(wordpressFidelityExport(), $this->site, $this->layout, $this->type);
+    wordpressFidelityPage('Fidelity page')->delete();
+
+    wordpressFidelityImport(wordpressFidelityExport(), $this->site, $this->layout, $this->type);
+
+    expect(Page::query()->where('name', 'Fidelity page')->exists())->toBeFalse();
 });
 
 it('keeps an import rollbackable when its own later writes land in a later second than the recorded provenance', function (): void {

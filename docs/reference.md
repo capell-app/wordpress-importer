@@ -37,6 +37,7 @@ WordPress Importer is an **Available** Capell package in the **Capell Operations
 ### Listeners
 
 - `CreateWordPressRedirectsForCompletingImport`
+- `CreateWordPressRedirectsForPublishedWorkspace`
 - `ImportWordPressMediaForCompletingImport`
 - `MapWordPressTaxonomiesAndAuthorsForCompletingImport`
 
@@ -46,6 +47,7 @@ WordPress Importer is an **Available** Capell package in the **Capell Operations
 - `BuildWordPressImportPreviewAction`
 - `ConvertWordPressGutenbergBlocksAction`
 - `CreateWordPressPermalinkRedirectsAction`
+- `CreateWordPressRedirectsForSessionAction`
 - `ExecuteWordPressSpoolSessionAction`
 - `ExecuteWordPressWxrImportAction`
 - `ImportWordPressMediaForPagesAction`

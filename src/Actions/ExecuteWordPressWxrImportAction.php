@@ -13,6 +13,7 @@ use Capell\MigrationAssistant\Enums\ImportSessionKind;
 use Capell\MigrationAssistant\Enums\ImportSessionStatus;
 use Capell\MigrationAssistant\Events\ImportFailed;
 use Capell\MigrationAssistant\Models\ImportSession;
+use Capell\MigrationAssistant\Support\ImportActor;
 use Capell\WordPressImporter\Support\WordPressImportedFields;
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Support\Str;
@@ -36,6 +37,13 @@ final class ExecuteWordPressWxrImportAction
         array $updateFields = [],
     ): ExternalPageImportExecutionResult {
         $targetData = AuthorizeExternalPageImportTargetAction::run($requestedTarget, $actor);
+
+        return ImportActor::run($actor, fn (): ExternalPageImportExecutionResult => $this->importInto($targetData, $path, $updateFields), $targetData->siteId);
+    }
+
+    /** @param list<string> $updateFields */
+    private function importInto(ExternalPageImportTargetData $targetData, string $path, array $updateFields): ExternalPageImportExecutionResult
+    {
         $spool = SpoolWordPressWxrAction::run($path);
         $defaultPageAttributes = $targetData->pageAttributes();
 
@@ -44,7 +52,7 @@ final class ExecuteWordPressWxrImportAction
         );
         $session = ImportSession::query()->create([
             'uuid' => (string) Str::uuid(),
-            'user_id' => $actor?->getAuthIdentifier() ?? auth()->id(),
+            'user_id' => auth()->id(),
             'target_type' => $target->type,
             'target_id' => is_int($target->id) ? $target->id : null,
             'target_label' => $target->label,

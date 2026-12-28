@@ -328,3 +328,25 @@ it('makes the featured image the page image even when the body uses the same fil
         ->and($edited->image()->sole()->is($editorImage))->toBeTrue()
         ->and($bodyOnly->image()->exists())->toBeFalse();
 });
+
+it('keeps what the owner writes in the page details while its pictures are fetched', function (): void {
+    // Bug caught: the details were written back from the copy that was read before the pictures were fetched.
+    Queue::fake();
+    Storage::fake('public');
+    $url = 'https://media.example.test/image.png';
+    $page = Page::factory()->create(['meta' => ['excerpt' => 'Imported', 'content' => '<img src="' . $url . '">', 'wordpress' => ['media_urls' => [$url]]]]);
+    Http::fake(function () use ($page): PromiseInterface {
+        $edited = Page::query()->withoutGlobalScopes()->whereKey($page->getKey())->sole();
+        $edited->forceFill(['meta' => [...(array) $edited->meta, 'excerpt' => 'Written by the owner']])->save();
+
+        return Http::response(wordPressImportedPngBytes(), 200, ['Content-Type' => 'image/png']);
+    });
+    app()->instance(ResolvesHostAddresses::class, new StaticWordPressMediaHostResolver(['media.example.test' => ['93.184.216.34']]));
+
+    expect(ImportWordPressMediaForPagesAction::run([$page]))->toBe(1);
+    $meta = $page->fresh()?->meta;
+
+    expect(data_get($meta, 'excerpt'))->toBe('Written by the owner')
+        ->and(data_get($meta, 'content'))->not->toContain('media.example.test')
+        ->and(data_get($meta, 'wordpress.imported_media.0.source_url'))->toBe($url);
+});
