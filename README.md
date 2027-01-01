@@ -12,7 +12,7 @@ Images come from public addresses only, and files over 50 MB are refused. If a d
 
 - **Price and availability:** Check current availability and price on the [Capell Marketplace listing](https://capell.app/marketplace/extensions/wordpress-importer).
 - **Licence:** Published under MIT in `composer.json`.
-- **Requires:** `PHP ^8.4`, `capell-app/admin ^1.0`, `capell-app/core ^1.0.100`, `capell-app/migration-assistant ^1.0.62`, `illuminate/support ^11.0|^12.0|^13.0`, `spatie/laravel-package-tools ^1.15`.
+- **Requires:** `PHP ^8.4`, `capell-app/admin ^1.0`, `capell-app/core ^1.0.100`, `capell-app/migration-assistant ^1.0.63`, `illuminate/support ^11.0|^12.0|^13.0`, `spatie/laravel-package-tools ^1.15`.
 - **Install:** `composer require capell-app/wordpress-importer`.
 
 ## Quick Start
@@ -31,7 +31,7 @@ WXR parsing, preview construction, execution, media import, and redirect creatio
 
 ## Limits And Pitfalls
 
-- Install the required Capell packages at the versions in `composer.json`: `capell-app/admin ^1.0`, `capell-app/core ^1.0.100`, `capell-app/migration-assistant ^1.0.62`.
+- Install the required Capell packages at the versions in `composer.json`: `capell-app/admin ^1.0`, `capell-app/core ^1.0.100`, `capell-app/migration-assistant ^1.0.63`.
 
 ## Screens And Workflow
 
@@ -44,6 +44,7 @@ WXR parsing, preview construction, execution, media import, and redirect creatio
 - Completed WordPress import report (frontend).
 - WordPress import validation errors (frontend).
 - WordPress import rollback state (frontend).
+- Close-up of the import result (admin).
 
 ## Install Impact
 

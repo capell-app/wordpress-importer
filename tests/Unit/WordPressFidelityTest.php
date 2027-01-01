@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Capell\Core\Actions\ResolvePublicPageByUrlAction;
+use Capell\Core\Contracts\Security\ResolvesHostAddresses;
 use Capell\Core\Models\Blueprint;
 use Capell\Core\Models\Layout;
 use Capell\Core\Models\Page;
@@ -12,16 +13,19 @@ use Capell\Core\Models\Term;
 use Capell\MigrationAssistant\Actions\ExecuteImportRollbackAction;
 use Capell\MigrationAssistant\Data\ExternalPageImportTargetData;
 use Capell\MigrationAssistant\Data\RollbackExecutionResultData;
+use Capell\MigrationAssistant\Enums\ImportSessionStatus;
 use Capell\MigrationAssistant\Models\ImportRollbackReport;
 use Capell\MigrationAssistant\Models\ImportSession;
 use Capell\Tests\Fixtures\Models\User;
 use Capell\WordPressImporter\Actions\ConvertWordPressGutenbergBlocksAction;
 use Capell\WordPressImporter\Actions\ExecuteWordPressWxrImportAction;
 use Capell\WordPressImporter\Actions\ReadWordPressWxrAction;
+use Capell\WordPressImporter\Tests\Fixtures\StaticWordPressMediaHostResolver;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Date;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Storage;
 use Spatie\Permission\Models\Permission;
@@ -142,6 +146,38 @@ HTML);
         ->and($conversion->unsupportedBlocks)->toEqualCanonicalizing(['core/embed', 'acme/slider']);
 });
 
+it('keeps the paragraphs, line breaks, captions and bold words of a text from the classic editor', function (): void {
+    // Bug caught: the text arrived as one run of words, and a picture with a caption was deleted.
+    $path = tempnam(sys_get_temp_dir(), 'capell-wxr-fidelity-classic-');
+    file_put_contents($path, wordpressFidelityExport(content: <<<'HTML'
+First paragraph.
+
+Second, <b>bold</b>.
+Next line.
+<ul>
+<li>One</li>
+</ul>
+[caption id="attachment_7" align="alignnone" width="300"]<img class="size-medium" src="https://fidelity.example.test/boat.jpg" alt="A boat" /> Our boat[/caption]
+
+Last paragraph.
+HTML));
+
+    try {
+        $content = ReadWordPressWxrAction::run($path)->readResult->rows[0]['post_content'];
+    } finally {
+        unlink($path);
+    }
+
+    expect($content)->toContain('<p>First paragraph.</p>')
+        ->toContain('<p>Second, <b>bold</b>.<br>Next line.</p>')
+        ->toContain('<li>One</li>')
+        ->toContain('alt="A boat"')
+        ->toContain('<figcaption>Our boat</figcaption>')
+        ->toContain('<p>Last paragraph.</p>')
+        ->not->toContain('[caption')
+        ->not->toContain('size-medium');
+});
+
 it('reads author emails, term slugs and unsupported blocks from the export', function (): void {
     $path = tempnam(sys_get_temp_dir(), 'capell-wxr-fidelity-read-');
     file_put_contents($path, wordpressFidelityExport(content: '<!-- wp:acme/slider --><div>Slides</div><!-- /wp:acme/slider -->'));
@@ -157,6 +193,22 @@ it('reads author emails, term slugs and unsupported blocks from the export', fun
         ->and($row['unsupported_blocks'])->toBe(['acme/slider'])
         ->and($row['post_content'])->toContain('Slides')
         ->and($row['field_hashes'])->toHaveKeys(['title', 'content', 'excerpt']);
+});
+
+it('brings the pictures in the text along when WordPress shows a smaller copy or one of another post', function (): void {
+    // Bug caught: only the post's own attachments were fetched, so the text kept loading its pictures from the old site.
+    $uploads = 'https://fidelity.example.test/wp-content/uploads/2026/05/';
+    $picture = (string) base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', true);
+    Http::fake([$uploads . '*' => Http::response($picture, 200, ['Content-Type' => 'image/png'])]);
+    app()->instance(ResolvesHostAddresses::class, new StaticWordPressMediaHostResolver(['fidelity.example.test' => ['93.184.216.34']]));
+    $export = wordpressFidelityExport(content: '<p>Boats</p><img src="' . $uploads . 'boat-1024x683.png" alt="A boat"><img src="' . $uploads . 'harbour.png" alt="The harbour">');
+
+    $session = wordpressFidelityImport($export, $this->site, $this->layout, $this->type);
+    $words = wordpressFidelityPage('Fidelity page')->translations()->firstOrFail()->content;
+
+    expect($session->status)->toBe(ImportSessionStatus::Completed, (string) $session->failure_reason)
+        ->and($words)->toContain('alt="A boat"')->toContain('alt="The harbour"')
+        ->and($words)->not->toContain('fidelity.example.test');
 });
 
 it('maps categories, tags and authors, never creates users, and an undo leaves the categories', function (): void {

@@ -4,12 +4,15 @@ declare(strict_types=1);
 
 namespace Capell\WordPressImporter\Services;
 
+use Capell\Core\Enums\HtmlSanitizerProfile;
 use Capell\Core\Support\Security\PublicHtmlSanitizer;
 use Capell\MigrationAssistant\Contracts\PathAwareImportSourceReader;
 use Capell\MigrationAssistant\Data\ExternalImportReadResult;
 use Capell\MigrationAssistant\Support\Xml\SafeXmlLoader;
 use Capell\WordPressImporter\Actions\ConvertWordPressGutenbergBlocksAction;
 use Capell\WordPressImporter\Support\WordPressAttachmentIndex;
+use Capell\WordPressImporter\Support\WordPressLeftBehind;
+use Capell\WordPressImporter\Support\WordPressParagraphs;
 use Closure;
 use Illuminate\Support\Str;
 use Override;
@@ -94,7 +97,7 @@ final class WxrReader implements PathAwareImportSourceReader
 
     /**
      * @param  Closure(array<string, mixed>, int): void  $onRow
-     * @return array{filename: string, site_title: string, wxr_version: string, attachment_count: int, skipped_item_count: int, item_errors: list<string>}
+     * @return array{filename: string, site_title: string, wxr_version: string, attachment_count: int, skipped_item_count: int, item_errors: list<string>, left_behind: array{other_types: array<string, int>, menu_links: int, own_fields: array<string, int>, seo_texts: int, comments: int}}
      */
     public function streamRows(string $path, Closure $onRow): array
     {
@@ -113,9 +116,10 @@ final class WxrReader implements PathAwareImportSourceReader
         $itemIndex = 0;
         $rowIndex = 0;
         $skippedItemCount = 0;
+        $leftBehind = new WordPressLeftBehind;
 
         try {
-            $this->withXmlReader($path, function (NativeXmlReader $reader) use (&$itemErrors, &$itemIndex, &$rowIndex, &$skippedItemCount, $attachmentIndex, $onRow, $sourceKey, $metadata): void {
+            $this->withXmlReader($path, function (NativeXmlReader $reader) use (&$itemErrors, &$itemIndex, &$rowIndex, &$skippedItemCount, $leftBehind, $attachmentIndex, $onRow, $sourceKey, $metadata): void {
                 while ($reader->read()) {
                     $this->rejectDoctype($reader);
 
@@ -128,7 +132,14 @@ final class WxrReader implements PathAwareImportSourceReader
                     $wp = $item->children('wp', true);
                     $postType = trim((string) $wp->post_type);
 
+                    // What the owner had thrown away stays thrown away.
+                    if (trim((string) $wp->status) === 'trash') {
+                        continue;
+                    }
+
                     if (! in_array($postType, ['page', 'post'], true)) {
+                        $leftBehind->addOtherItem($postType, (string) $item->children('content', true)->encoded);
+
                         continue;
                     }
 
@@ -150,6 +161,7 @@ final class WxrReader implements PathAwareImportSourceReader
                         continue;
                     }
 
+                    $leftBehind->addFieldsOf($wp);
                     $rowIndex++;
                     $onRow($row, $rowIndex);
                 }
@@ -164,6 +176,7 @@ final class WxrReader implements PathAwareImportSourceReader
                 'attachment_count' => $attachmentIndex->count(),
                 'skipped_item_count' => $skippedItemCount,
                 'item_errors' => $itemErrors,
+                'left_behind' => $leftBehind->toArray(),
             ];
         } finally {
             $attachmentIndex->close();
@@ -192,17 +205,26 @@ final class WxrReader implements PathAwareImportSourceReader
                 $authors[$author['login']] = $author;
             }
         }
+
         $rows = [];
         $itemErrors = [];
         $itemIndex = 0;
         $skippedItemCount = 0;
+        $leftBehind = new WordPressLeftBehind;
 
         foreach ($channel->item as $item) {
             $itemIndex++;
             $wp = $item->children('wp', true);
             $postType = trim((string) $wp->post_type);
 
+            // What the owner had thrown away stays thrown away.
+            if (trim((string) $wp->status) === 'trash') {
+                continue;
+            }
+
             if (! in_array($postType, ['page', 'post'], true)) {
+                $leftBehind->addOtherItem($postType, (string) $item->children('content', true)->encoded);
+
                 continue;
             }
 
@@ -215,6 +237,7 @@ final class WxrReader implements PathAwareImportSourceReader
                     $authors,
                     static fn (string $attachmentId): ?string => $attachmentUrls[$attachmentId] ?? null,
                 );
+                $leftBehind->addFieldsOf($wp);
             } catch (Throwable $throwable) {
                 $skippedItemCount++;
                 if (count($itemErrors) < $this->maximumStoredItemErrors()) {
@@ -235,6 +258,7 @@ final class WxrReader implements PathAwareImportSourceReader
                 'attachment_count' => array_sum(array_map(count(...), $attachmentsByParent)),
                 'skipped_item_count' => $skippedItemCount,
                 'item_errors' => $itemErrors,
+                'left_behind' => $leftBehind->toArray(),
             ],
             suggestedTarget: 'page',
         );
@@ -342,8 +366,9 @@ final class WxrReader implements PathAwareImportSourceReader
             'authors' => [],
         ];
         $insideChannel = false;
+        $reachedEnd = false;
 
-        $this->withXmlReader($path, function (NativeXmlReader $reader) use (&$metadata, &$insideChannel): void {
+        $this->withXmlReader($path, function (NativeXmlReader $reader) use (&$metadata, &$insideChannel, &$reachedEnd): void {
             while ($reader->read()) {
                 $this->rejectDoctype($reader);
 
@@ -354,6 +379,8 @@ final class WxrReader implements PathAwareImportSourceReader
                 }
 
                 if ($reader->nodeType === NativeXmlReader::END_ELEMENT && $reader->localName === 'channel') {
+                    $reachedEnd = true;
+
                     return;
                 }
 
@@ -395,6 +422,9 @@ final class WxrReader implements PathAwareImportSourceReader
                 }
             }
         });
+
+        // The reader stops at damage as it does at the end, and a large export can be cut off on its way.
+        throw_if($insideChannel && ! $reachedEnd, RuntimeException::class, (string) __('capell-wordpress-importer::commands.import.export_cut_off', ['path' => $path]));
 
         return $metadata;
     }
@@ -548,7 +578,15 @@ final class WxrReader implements PathAwareImportSourceReader
         $exportedContent = trim((string) $content->encoded);
         $postContentRaw = $this->sanitiseRawContent($exportedContent, $sanitizer);
         $conversion = ConvertWordPressGutenbergBlocksAction::run($exportedContent);
-        $postContent = $sanitizer->sanitize($this->stripUnsafeMarkupComments($this->normalizeContent($conversion->html), keepBlockComments: false));
+        $words = $this->stripUnsafeMarkupComments($this->normalizeContent($conversion->html), keepBlockComments: false);
+
+        // Blocks bring their own paragraphs; a text of the classic editor has only blank lines.
+        if (! str_contains($exportedContent, '<!-- wp:')) {
+            $words = WordPressParagraphs::add($words);
+        }
+
+        // Taking names out of finished markup can move a quote, so the sanitiser has the last word.
+        $postContent = $sanitizer->sanitize($this->withoutClasses($sanitizer->sanitize($words, HtmlSanitizerProfile::RichText)), HtmlSanitizerProfile::RichText);
         $postExcerpt = $sanitizer->sanitize($this->stripUnsafeMarkupComments(trim((string) $excerpt->encoded), keepBlockComments: false));
         $authorLogin = trim((string) $dc->creator);
         $author = $authors[$authorLogin] ?? null;
@@ -559,10 +597,10 @@ final class WxrReader implements PathAwareImportSourceReader
             $this->inlineAttachments($wp, $postTitle),
             $parentAttachments,
         ));
-        $mediaUrls = array_values(array_unique(array_map(
-            static fn (array $attachment): string => $attachment['url'],
-            $attachments,
-        )));
+        $mediaUrls = array_values(array_unique([
+            ...array_map(static fn (array $attachment): string => $attachment['url'], $attachments),
+            ...$this->uploadsShownIn($postContent),
+        ]));
         $thumbnailMediaUrl = $this->thumbnailMediaUrl($wp, $attachmentUrl);
 
         return [
@@ -629,6 +667,19 @@ final class WxrReader implements PathAwareImportSourceReader
         }
 
         return null;
+    }
+
+    /**
+     * The pictures a visitor sees in the text. WordPress puts a smaller copy there, such as boat-1024x683.jpg, and lets
+     * a post use a picture that belongs to another one, so the post's own attachments do not name them.
+     *
+     * @return list<string>
+     */
+    private function uploadsShownIn(string $html): array
+    {
+        preg_match_all('/<img\b[^>]*\ssrc="(https?:\/\/[^"?#&]+\/wp-content\/uploads\/[^"?#&]+)"/i', $html, $matches);
+
+        return array_values(array_unique($matches[1]));
     }
 
     /** @return array<string, string> */
@@ -837,6 +888,14 @@ final class WxrReader implements PathAwareImportSourceReader
                     return '';
                 }
 
+                $figure = in_array(strtolower($openingShortcode), ['caption', 'wp_caption'], true)
+                    ? $this->figureFromCaption($matches[2], $enclosedContent)
+                    : null;
+
+                if ($figure !== null) {
+                    return $figure;
+                }
+
                 $plainText = html_entity_decode(strip_tags($enclosedContent), ENT_QUOTES | ENT_HTML5, 'UTF-8');
 
                 return htmlspecialchars(trim($plainText), ENT_QUOTES | ENT_SUBSTITUTE | ENT_HTML5, 'UTF-8');
@@ -845,6 +904,29 @@ final class WxrReader implements PathAwareImportSourceReader
         ) ?? $content;
 
         return trim($content);
+    }
+
+    /** A picture that WordPress shows with a caption, or null when the shortcode holds none. */
+    private function figureFromCaption(string $attributes, string $content): ?string
+    {
+        if (preg_match('/\A\s*((?:<a\b[^>]*>\s*)?<img\b[^>]*>(?:\s*<\/a>)?)(.*)\z/is', $content, $matches) !== 1) {
+            return null;
+        }
+
+        $caption = trim($matches[2]);
+
+        // Before WordPress 3.4 the words stood in the shortcode itself.
+        if ($caption === '' && preg_match('/\bcaption="([^"]*)"/i', $attributes, $legacy) === 1) {
+            $caption = trim($legacy[1]);
+        }
+
+        return '<figure>' . $matches[1] . ($caption === '' ? '' : '<figcaption>' . $caption . '</figcaption>') . '</figure>';
+    }
+
+    /** Class names belong to the old theme and mean nothing, or something else, here. */
+    private function withoutClasses(string $html): string
+    {
+        return preg_replace('/(<[a-z][a-z0-9]*\b[^>]*?)\sclass="[^"]*"/i', '$1', $html) ?? $html;
     }
 
     private function maximumIndexedAttachments(): int

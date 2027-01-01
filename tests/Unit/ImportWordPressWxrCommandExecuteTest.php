@@ -141,6 +141,38 @@ XML);
         ->and($page->refresh()->meta['content'] ?? null)->not->toContain('https://example.test/uploads/executable.jpg');
 });
 
+it('finishes a command import and names the picture that the old site does not give', function (): void {
+    // Outcome: one missing picture ended the command in a stack trace, with the import marked as failed.
+    Http::swap(new Factory);
+    Http::fake(['*' => Http::response('', 503)]);
+    $site = Site::factory()->withTranslations()->create();
+    $path = tempnam(sys_get_temp_dir(), 'capell-wxr-missing-picture-');
+    file_put_contents($path, wordpressHoursExport('Hours', '<p>Open on Mondays.</p>', 'Mondays'));
+    $options = [
+        'path' => $path,
+        '--execute' => true,
+        '--json' => true,
+        '--site-id' => $site->getKey(),
+        '--layout-id' => Layout::factory()->create()->getKey(),
+        '--type-id' => Blueprint::factory()->page()->create()->getKey(),
+        '--actor-id' => auth()->id(),
+    ];
+
+    DB::commit();
+
+    try {
+        $exitCode = Artisan::call('wordpress-importer:import', $options);
+    } finally {
+        DB::beginTransaction();
+    }
+
+    $session = ImportSession::query()->where('source_environment', 'wordpress-wxr')->latest('id')->firstOrFail();
+
+    expect($exitCode)->toBe(0)
+        ->and($session->status)->toBe(ImportSessionStatus::Completed)
+        ->and(json_encode(data_get($session->result_summary, 'notes'), JSON_THROW_ON_ERROR))->toContain('hours.png');
+});
+
 it('requires target ids when executing', function (): void {
     $path = tempnam(sys_get_temp_dir(), 'capell-wxr-command-execute-missing-');
     file_put_contents($path, <<<'XML'
@@ -315,10 +347,13 @@ it('keeps the old address of a public post whose page arrives as a draft for som
     foreach (['ViewAny:Page', 'View:Page', 'Create:Page', 'Update:Page', CapellPermission::PublishPage->name()] as $right) {
         Permission::findOrCreate($right, 'web');
     }
+
     $role = Role::findOrCreate('page-writer', 'web');
     $role->syncPermissions(['ViewAny:Page', 'View:Page', 'Create:Page', 'Update:Page']);
+
     $writer = User::factory()->createOne();
     $writer->assignRoleForSite($site, $role);
+
     resolve(PermissionRegistrar::class)->forgetCachedPermissions();
     resolve(PermissionRegistrar::class)->setPermissionsTeamId($site->id);
     $this->actingAs($writer->refresh());
@@ -439,7 +474,7 @@ it('does not count a busy page tree as a try of the picture', function (): void 
         expect($session->status)->toBe(ImportSessionStatus::Failed, $try)
             ->and(data_get($session->result_summary, 'wordpress_media.failed_urls', []))->toBe([]);
         $busy = $try === 'first try';
-        rescue(static fn () => RetryImportSessionAction::run($session), report: false);
+        rescue(static fn (): mixed => RetryImportSessionAction::run($session), report: false);
         $session->refresh();
     }
 

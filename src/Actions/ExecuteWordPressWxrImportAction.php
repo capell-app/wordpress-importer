@@ -16,6 +16,7 @@ use Capell\MigrationAssistant\Models\ImportSession;
 use Capell\MigrationAssistant\Support\ImportActor;
 use Capell\WordPressImporter\Support\WordPressImportedFields;
 use Illuminate\Contracts\Auth\Authenticatable;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Lorisleiva\Actions\Concerns\AsFake;
 use Lorisleiva\Actions\Concerns\AsObject;
@@ -47,9 +48,17 @@ final class ExecuteWordPressWxrImportAction
         $spool = SpoolWordPressWxrAction::run($path);
         $defaultPageAttributes = $targetData->pageAttributes();
 
-        $target = resolve(PageImportTargetResolver::class)->create(
-            (string) __('capell-wordpress-importer::commands.import.target_label'),
-        );
+        try {
+            $target = resolve(PageImportTargetResolver::class)->create(
+                (string) __('capell-wordpress-importer::commands.import.target_label'),
+            );
+        } catch (Throwable $throwable) {
+            // Refused, so nothing will read this copy of the export.
+            Storage::disk($spool->disk)->deleteDirectory($spool->directory);
+
+            throw $throwable;
+        }
+
         $session = ImportSession::query()->create([
             'uuid' => (string) Str::uuid(),
             'user_id' => auth()->id(),

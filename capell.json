@@ -145,7 +145,7 @@
             },
             {
                 "question": "What does not come across from WordPress?",
-                "answer": "Comments, users, revisions and custom post types stay behind. Shortcodes are taken out, and any text a shortcode wraps is kept as plain text, so a gallery or form shortcode leaves nothing. A post keeps its original date only if WordPress had it published, and everything else arrives unpublished."
+                "answer": "Comments, users, revisions, custom post types, menus, your own fields and the titles and descriptions written for search engines stay behind. The preview counts all of these but users and revisions before anything is written. Shortcodes are taken out, and any text a shortcode wraps is kept as plain text, so a gallery or form shortcode leaves nothing. A post keeps its original date only if WordPress had it published, and everything else arrives unpublished."
             },
             {
                 "question": "Will my old WordPress links redirect to the new pages?",
@@ -157,6 +157,11 @@
             }
         ],
         "screenshots": [
+            {
+                "path": "docs/screenshots/wordpress-importer-close-up.webp",
+                "alt": "Result summary counting pages imported, pages skipped and addresses created.",
+                "caption": "After an import from WordPress you see what came across and what was skipped."
+            },
             {
                 "path": "docs/assets/marketplace/extension-card.jpg",
                 "alt": "Marketplace card for WordPress Importer showing import report screens and the steps Upload, Preview and Map",

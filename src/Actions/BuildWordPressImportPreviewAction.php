@@ -10,7 +10,7 @@ use Lorisleiva\Actions\Concerns\AsFake;
 use Lorisleiva\Actions\Concerns\AsObject;
 
 /**
- * @method static WordPressImportPreviewData run(string $path)
+ * @method static WordPressImportPreviewData run(string $path, ?int $siteId = null)
  */
 final class BuildWordPressImportPreviewAction
 {
@@ -58,11 +58,12 @@ final class BuildWordPressImportPreviewAction
         return self::WXR_FIELD_MAPPING;
     }
 
-    public function handle(string $path): WordPressImportPreviewData
+    public function handle(string $path, ?int $siteId = null): WordPressImportPreviewData
     {
         $wxr = ReadWordPressWxrAction::run($path);
         $preview = ApplyWordPressPreviewIdempotencyAction::run(
             resolve(ExternalImportPreviewBuilder::class)->build($wxr->readResult, self::WXR_FIELD_MAPPING),
+            $siteId,
         );
 
         return new WordPressImportPreviewData(

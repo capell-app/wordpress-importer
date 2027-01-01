@@ -23,11 +23,13 @@ use Symfony\Component\Console\Formatter\OutputFormatter;
 
 final class ImportWordPressWxrCommand extends Command
 {
+    private const int NAMES_SHOWN = 20;
+
     protected $signature = 'wordpress-importer:import
         {path : Absolute or relative path to the WordPress WXR export}
         {--json : Output the parsed Migration Assistant preview (or execution result) as JSON}
         {--execute : Execute the WXR preview into Capell pages, page URLs, media, and redirects}
-        {--site-id= : Target Capell site id (required with --execute)}
+        {--site-id= : Target Capell site id (required with --execute; with it, the preview counts posts that are already on the site as skipped)}
         {--layout-id= : Target layout id for imported pages (required with --execute)}
         {--type-id= : Target page type/blueprint id for imported pages (required with --execute)}
         {--actor-id= : Authorized Capell user id for the import (required with --execute)}
@@ -61,15 +63,17 @@ final class ImportWordPressWxrCommand extends Command
             }
         }
 
-        $importPreview = BuildWordPressImportPreviewAction::run($path);
+        $importPreview = BuildWordPressImportPreviewAction::run($path, $this->optionalIntOption('site-id'));
         $result = $importPreview->readResult;
         $preview = $importPreview->preview;
         $omittedCount = is_numeric($result->metadata['skipped_item_count'] ?? null) ? (int) $result->metadata['skipped_item_count'] : 0;
         $itemErrors = $result->metadata['item_errors'] ?? [];
         $itemErrors = is_array($itemErrors) ? array_values(array_filter($itemErrors, is_string(...))) : [];
 
+        $leftBehind = $this->leftBehind($result->metadata['left_behind'] ?? null);
+
         if ((bool) $this->option('json')) {
-            $this->output->writeln(json_encode([...$preview->toArray(), 'omitted_items' => ['count' => $omittedCount, 'errors' => $itemErrors]], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
+            $this->output->writeln(json_encode([...$preview->toArray(), 'omitted_items' => ['count' => $omittedCount, 'errors' => $itemErrors], 'left_behind' => $leftBehind], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
 
             return SymfonyCommand::SUCCESS;
         }
@@ -102,7 +106,79 @@ final class ImportWordPressWxrCommand extends Command
             [[count($preview->rows), $preview->creates, $preview->skips, $preview->target]],
         );
 
+        $this->showLeftBehind($leftBehind);
+
         return $preview->errors === [] ? SymfonyCommand::SUCCESS : SymfonyCommand::FAILURE;
+    }
+
+    /**
+     * @return array{other_types: array<string, int>, menu_links: int, own_fields: array<string, int>, seo_texts: int, comments: int}
+     */
+    private function leftBehind(mixed $metadata): array
+    {
+        $metadata = is_array($metadata) ? $metadata : [];
+        $counts = static function (mixed $values): array {
+            $counts = [];
+
+            foreach (is_array($values) ? $values : [] as $name => $count) {
+                if (is_int($count)) {
+                    $counts[(string) $name] = $count;
+                }
+            }
+
+            return $counts;
+        };
+
+        return [
+            'other_types' => $counts($metadata['other_types'] ?? null),
+            'menu_links' => is_int($metadata['menu_links'] ?? null) ? $metadata['menu_links'] : 0,
+            'own_fields' => $counts($metadata['own_fields'] ?? null),
+            'seo_texts' => is_int($metadata['seo_texts'] ?? null) ? $metadata['seo_texts'] : 0,
+            'comments' => is_int($metadata['comments'] ?? null) ? $metadata['comments'] : 0,
+        ];
+    }
+
+    /**
+     * Name what the export holds and this import leaves in WordPress, so nobody finds out after the move.
+     *
+     * @param  array{other_types: array<string, int>, menu_links: int, own_fields: array<string, int>, seo_texts: int, comments: int}  $leftBehind
+     */
+    private function showLeftBehind(array $leftBehind): void
+    {
+        $lines = array_filter([
+            $leftBehind['other_types'] === [] ? null : (string) __('capell-wordpress-importer::commands.import.left_behind.other_types', ['list' => $this->namesWithCounts($leftBehind['other_types'])]),
+            $leftBehind['menu_links'] === 0 ? null : (string) __('capell-wordpress-importer::commands.import.left_behind.menu_links', ['count' => $leftBehind['menu_links']]),
+            $leftBehind['own_fields'] === [] ? null : (string) __('capell-wordpress-importer::commands.import.left_behind.own_fields', ['list' => $this->namesWithCounts($leftBehind['own_fields'])]),
+            $leftBehind['seo_texts'] === 0 ? null : (string) __('capell-wordpress-importer::commands.import.left_behind.seo_texts', ['count' => $leftBehind['seo_texts']]),
+            $leftBehind['comments'] === 0 ? null : (string) __('capell-wordpress-importer::commands.import.left_behind.comments', ['count' => $leftBehind['comments']]),
+        ]);
+
+        if ($lines === []) {
+            return;
+        }
+
+        $this->components->warn((string) __('capell-wordpress-importer::commands.import.left_behind.heading'));
+
+        foreach ($lines as $line) {
+            $this->line('  - ' . OutputFormatter::escape($line));
+        }
+    }
+
+    /** @param  array<string, int>  $counts */
+    private function namesWithCounts(array $counts): string
+    {
+        $names = [];
+
+        foreach (array_slice($counts, 0, self::NAMES_SHOWN, true) as $name => $count) {
+            $names[] = sprintf('%s (%d)', $name, $count);
+        }
+
+        $list = implode(', ', $names);
+        $more = count($counts) - count($names);
+
+        return $more > 0
+            ? (string) __('capell-wordpress-importer::commands.import.left_behind.and_more', ['list' => $list, 'count' => $more])
+            : $list;
     }
 
     private function executeImport(string $path): int
@@ -114,6 +190,9 @@ final class ImportWordPressWxrCommand extends Command
             blueprintId: $this->requiredIntOption('type-id'),
             languageId: $this->optionalIntOption('language-id') ?? $this->siteLanguageId(),
         );
+
+        // A picture the old site does not give is named in the result, and the import finishes.
+        config()->set('wordpress-importer.media.try_again_now', true);
 
         $result = ExecuteWordPressWxrImportAction::run(
             $path,

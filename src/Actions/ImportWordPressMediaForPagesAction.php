@@ -107,11 +107,18 @@ final class ImportWordPressMediaForPagesAction
                 continue;
             }
 
-            $stored = $this->fetchAndStore($page, $session, $mediaUrl, $importedMedia);
+            // A command has nobody to press retry for it, so it asks as often as it ever will and then goes on.
+            do {
+                $stored = $this->fetchAndStore($page, $session, $mediaUrl, $importedMedia);
+
+                if (! $stored instanceof WordPressMediaFailure) {
+                    break;
+                }
+
+                $this->recordMediaCheckpoint($session, $page, $mediaUrl, $stored, newlyImported: false);
+            } while ($session instanceof ImportSession && config()->boolean('wordpress-importer.media.try_again_now', false) && ! $this->isGivenUp($session, $page, $mediaUrl));
 
             if ($stored instanceof WordPressMediaFailure) {
-                $this->recordMediaCheckpoint($session, $page, $mediaUrl, $stored, newlyImported: false);
-
                 if ($session instanceof ImportSession && ! $this->isGivenUp($session, $page, $mediaUrl)) {
                     $pending++;
                 } else {
@@ -491,7 +498,7 @@ final class ImportWordPressMediaForPagesAction
         $failedUrls = is_array($checkpoint['failed_urls'] ?? null) ? $checkpoint['failed_urls'] : [];
         $checkpointKey = $this->checkpointKey($page, $mediaUrl);
 
-        if ($failure === null) {
+        if (! $failure instanceof WordPressMediaFailure) {
             unset($failedUrls[$checkpointKey]);
         } else {
             $earlierTries = data_get($failedUrls, [$checkpointKey, 'tries']);

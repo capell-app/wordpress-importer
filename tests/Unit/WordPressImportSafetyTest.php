@@ -7,16 +7,19 @@ use Capell\Core\Models\Blueprint;
 use Capell\Core\Models\Layout;
 use Capell\Core\Models\Page;
 use Capell\Core\Models\Site;
+use Capell\MigrationAssistant\Actions\PruneImportEvidenceAction;
 use Capell\MigrationAssistant\Contracts\MigrationAssistantRowContributor;
 use Capell\MigrationAssistant\Data\ExternalPageImportTargetData;
 use Capell\MigrationAssistant\Enums\ImportSessionStatus;
 use Capell\MigrationAssistant\Models\ImportRollbackReport;
+use Capell\MigrationAssistant\Models\ImportSession;
 use Capell\Tests\Fixtures\Models\User;
 use Capell\WordPressImporter\Actions\ExecuteWordPressWxrImportAction;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Notification;
+use Illuminate\Support\Facades\Storage;
 use Spatie\Permission\Models\Role;
 
 beforeEach(function (): void {
@@ -94,6 +97,54 @@ function wordpressSafetyChunkFailureItems(): array
     ];
 }
 
+function wordpressSafetyKeepsExport(ImportSession $session): bool
+{
+    $disk = data_get($session->manifest, 'wordpress_wxr.disk');
+    $chunk = data_get($session->manifest, 'wordpress_wxr.chunk_paths.0');
+
+    return is_string($disk) && is_string($chunk) && Storage::disk($disk)->exists($chunk);
+}
+
+it('keeps no copy of the export once everything is in, and keeps it for the retry of a failed import', function (): void {
+    // Bug caught: every draft, private post and author email of the old site stayed on the disk for good.
+    [, $target] = wordpressSafetyTarget();
+    $done = ExecuteWordPressWxrImportAction::run(wordpressSafetyExport([
+        '<item><title>Private notes</title><wp:post_id>321</wp:post_id><wp:post_name>notes</wp:post_name><wp:post_type>post</wp:post_type><wp:status>private</wp:status></item>',
+    ]), $target)->session->refresh();
+    wordpressSafetyFailOnBrokenPage();
+    $failed = ExecuteWordPressWxrImportAction::run(wordpressSafetyExport(wordpressSafetyChunkFailureItems()), $target)->session->refresh();
+
+    expect($done->status)->toBe(ImportSessionStatus::Completed)
+        ->and(wordpressSafetyKeepsExport($done))->toBeFalse()
+        ->and($failed->status)->toBe(ImportSessionStatus::Failed)
+        ->and(wordpressSafetyKeepsExport($failed))->toBeTrue();
+});
+
+it('removes the files of a failed import with its record once that is old, and no folder that is not its own', function (string $directory, bool $goes): void {
+    // Bug caught: the clean-up never touched a folder, so the drafts and private posts of a failed import stayed for good.
+    [, $target] = wordpressSafetyTarget();
+    wordpressSafetyFailOnBrokenPage();
+    $session = ExecuteWordPressWxrImportAction::run(wordpressSafetyExport(wordpressSafetyChunkFailureItems()), $target)->session->refresh();
+    $diskName = data_get($session->manifest, 'wordpress_wxr.disk');
+    $disk = Storage::disk(is_string($diskName) ? $diskName : 'local');
+    $own = (string) $session->working_dir;
+    $named = $directory === 'own' ? $own : $directory;
+    $disk->put('kept/' . basename($own) . '/manifest.json', '{}');
+    $session->forceFill(['working_dir' => $named, 'source_package_path' => $named . '/manifest.json', 'result_summary' => []])->saveQuietly();
+    $session->rollbackReports()->delete();
+    ImportSession::query()->whereKey($session->id)->toBase()->update(['updated_at' => now()->subDays(31)]);
+
+    expect(PruneImportEvidenceAction::run(prune: true)->pruned)->toBe($goes ? 1 : 0)
+        ->and($disk->directoryExists($own))->toBe(! $goes)
+        ->and($disk->exists('kept/' . basename($own) . '/manifest.json'))->toBeTrue()
+        ->and($session->fresh() === null)->toBe($goes);
+})->with([
+    'its own folder' => ['own', true],
+    'a folder elsewhere' => ['kept', false],
+    'the folder of all imports' => ['wordpress-importer/spools', false],
+    'a way out of it' => ['wordpress-importer/spools/../../kept', false],
+]);
+
 it('imports a password-protected post as unpublished and never stores the password', function (): void {
     [, $target] = wordpressSafetyTarget();
     $path = wordpressSafetyExport([
@@ -109,6 +160,19 @@ it('imports a password-protected post as unpublished and never stores the passwo
     expect($page->publishVisibilityState())->not->toBe(PublishVisibilityStateEnum::published)
         ->and(data_get($page->meta, 'wordpress.password_protected'))->toBeTrue()
         ->and(json_encode($page->meta, JSON_THROW_ON_ERROR))->not->toContain('hunter2-secret');
+});
+
+it('leaves posts from the bin of the old site behind', function (): void {
+    // Bug caught: WordPress exports its bin as well, and what the owner had thrown away came back as drafts.
+    [$site, $target] = wordpressSafetyTarget();
+    $path = wordpressSafetyExport([
+        '<item><title>Kept draft</title><wp:post_id>311</wp:post_id><wp:post_name>kept</wp:post_name><wp:post_type>post</wp:post_type><wp:status>draft</wp:status></item>',
+        '<item><title>Thrown away</title><wp:post_id>312</wp:post_id><wp:post_name>old__trashed</wp:post_name><wp:post_type>post</wp:post_type><wp:status>trash</wp:status></item>',
+    ]);
+
+    ExecuteWordPressWxrImportAction::run($path, $target);
+
+    expect(Page::query()->withoutGlobalScopes()->where('site_id', $site->getKey())->pluck('name')->all())->toBe(['Kept draft']);
 });
 
 it('stores imported post HTML without scripts, event handlers or script URLs', function (): void {
@@ -131,6 +195,20 @@ it('stores imported post HTML without scripts, event handlers or script URLs', f
         ->and($stored)->not->toContain('onerror')
         ->and($stored)->not->toContain('onload')
         ->and($stored)->not->toContain('javascript:');
+});
+
+it('refuses an export that was cut off instead of importing the part that is there', function (): void {
+    // Bug caught: the import finished without a word, and every post after the cut was missing.
+    [$site, $target] = wordpressSafetyTarget();
+    $path = wordpressSafetyExport([
+        '<item><title>First post</title><wp:post_id>331</wp:post_id><wp:post_name>first</wp:post_name><wp:post_type>post</wp:post_type><wp:status>publish</wp:status></item>',
+        '<item><title>Second post</title><wp:post_id>332</wp:post_id><wp:post_name>second</wp:post_name><wp:post_type>post</wp:post_type><wp:status>publish</wp:status></item>',
+    ]);
+    $export = (string) file_get_contents($path);
+    file_put_contents($path, substr($export, 0, (int) strpos($export, '<item><title>Second post')));
+
+    expect(fn () => ExecuteWordPressWxrImportAction::run($path, $target))->toThrow(RuntimeException::class, 'cannot be read to its end')
+        ->and(Page::query()->withoutGlobalScopes()->where('site_id', $site->getKey())->exists())->toBeFalse();
 });
 
 it('drops HTML comments and processing instructions that a browser could parse as markup', function (): void {

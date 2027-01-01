@@ -5,7 +5,7 @@
         "default": {
             "source": {
                 "ref": "HEAD",
-                "commit": "49bc22b018114dc60e51b27d9f508f5ec018cd53",
+                "commit": "430d430f252d0e45df5361d2aa1856591ea2a060",
                 "providers": {
                     "Providers/WordPressImporterServiceProvider.php": "9fbcc0027ba3d2dd9890d420658db41ab9363eb56829b51ae16e4152b1d3d83a"
                 },

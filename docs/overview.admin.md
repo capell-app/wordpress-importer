@@ -24,17 +24,17 @@ For a headless audit, an integrator can run `wordpress-importer:import <path>` a
 
 ## Review publication and converted content
 
-The reader imports WordPress `page` and `post` items. Attachments support media lookup, but custom post types, comments, users, and revisions are not created as Capell content records.
+The reader imports WordPress `page` and `post` items. Attachments support media lookup, but custom post types, menus, your own fields, the titles and descriptions written for search engines, comments, users, and revisions are not created as Capell content records. The preview names the other content types, menus, own fields, SEO texts and comments it finds, with counts, before anything is written.
 
 WordPress `post_status` is retained as metadata. Only posts WordPress had published keep their date as the page's **Visible from** value. Drafts, scheduled (`future`), private and pending posts arrive unpublished, so publish them yourself once you have reviewed them.
 
-Block-editor content is converted to plain HTML (see below). Most WordPress shortcodes become visible placeholder elements rather than equivalent Capell components, while the original raw content and detected shortcode names remain in WordPress metadata for review.
+Block-editor content is converted to plain HTML (see below). Most WordPress shortcodes are taken out, and any text one wraps is kept as plain text, while the original raw content and detected shortcode names remain in WordPress metadata for review.
 
 ## Media and recovery
 
 Only absolute HTTP or HTTPS media URLs are considered. Downloads reject private or reserved network addresses, do not follow redirects, and accept detected JPEG, PNG, GIF, WebP, or AVIF image bytes only. The defaults are a 20-second request timeout and a 50 MB limit per image; integrators can change them with `CAPELL_WORDPRESS_IMPORTER_MEDIA_TIMEOUT` and `CAPELL_WORDPRESS_IMPORTER_MEDIA_MAX_BYTES`.
 
-Execution is checkpointed in chunks and media is checkpointed per page and source URL. A file that cannot come over, because it is not a picture, is too large or is gone from the old site, is named in the result, and the import completes without it. An address that does not answer leaves already-created pages and successful downloads in place, marks the session failed, and lists pending downloads; after a second failed try that file is left out and named too. A retry writes to the workspace of the import only while that is open; otherwise it stops and says what to do. Retry the same session after fixing reachability or limits: previously completed chunks and media are skipped. Retry requires the stored spool manifest and chunks to remain on the configured Migration Assistant disk.
+Execution is checkpointed in chunks and media is checkpointed per page and source URL. A file that cannot come over, because it is not a picture, is too large or is gone from the old site, is named in the result, and the import completes without it. An address that does not answer leaves already-created pages and successful downloads in place, marks the session failed, and lists pending downloads; after a second failed try that file is left out and named too. The import command makes both tries itself and finishes, naming the file, so one picture the old site does not give does not end it. A retry writes to the workspace of the import only while that is open; otherwise it stops and says what to do. Retry the same session after fixing reachability or limits: previously completed chunks and media are skipped. Retry requires the stored spool manifest and chunks to remain on the configured Migration Assistant disk.
 
 ## Good to know
 

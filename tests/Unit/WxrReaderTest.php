@@ -823,3 +823,15 @@ it('creates no WordPress redirects when URL Manager is not installed', function 
         ->and($report->redirects)->toBe([])
         ->and(RedirectRule::query()->count())->toBe(0);
 });
+
+it('lets no attribute become a script', function (): void {
+    $path = tempnam(sys_get_temp_dir(), 'capell-wxr-');
+    file_put_contents($path, '<?xml version="1.0" encoding="UTF-8" ?><rss version="2.0" xmlns:excerpt="http://wordpress.org/export/1.2/excerpt/" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:wp="http://wordpress.org/export/1.2/"><channel><title>x</title><wp:wxr_version>1.2</wp:wxr_version><item><title>About</title><link>https://example.test/about/</link><content:encoded><![CDATA[<p><img src="https://example.test/x.jpg" alt=\'p class="q\' title="\' onerror=alert(1) x="></p>]]></content:encoded><wp:post_id>10</wp:post_id><wp:post_name>about</wp:post_name><wp:post_type>page</wp:post_type><wp:status>publish</wp:status></item></channel></rss>');
+    $content = ReadWordPressWxrAction::run($path)->readResult->rows[0]['post_content'] ?? null;
+    throw_unless(is_string($content), RuntimeException::class, 'Expected the words of the page.');
+    $dom = new DOMDocument;
+    @$dom->loadHTML('<body>' . $content . '</body>');
+    $image = $dom->getElementsByTagName('img')->item(0);
+    expect($image)->toBeInstanceOf(DOMElement::class)
+        ->and($image?->hasAttribute('onerror'))->toBeFalse();
+});

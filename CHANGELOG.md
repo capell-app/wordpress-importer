@@ -4,6 +4,15 @@ All notable changes to `capell-app/wordpress-importer` will be documented in thi
 
 ## Unreleased
 
+- The files of a failed import are removed together with its record when the clean-up of old imports runs. They stayed on the disk for good.
+- With `--site-id`, the preview counts posts that are already on the site as skipped. It counted every one as new.
+- An export that was cut off, or that is damaged half way, is refused with the reason. The import brought the first part and said nothing about the rest.
+- Pictures in the text come over in the size the text shows, and also when they belong to another post. The text kept loading them from the old site.
+- A text from the classic editor keeps its paragraphs and line breaks. It arrived as one run of words.
+- A picture with a caption stays in the text, with its caption. The import kept only the words. Bold, italic, struck-out and small text, captions and merged table cells stay too.
+- Posts and pages in the bin of the old site stay behind. They came over as drafts.
+- The working copy of an export is removed as soon as its import is complete. It holds drafts, private posts and the authors' email addresses, and stayed on the disk. A failed import keeps it for the retry.
+- The preview names what stays behind in WordPress, with counts: other content types, menu links, a site's own fields, the titles and descriptions of an SEO plugin, and comments. It left them out without a word. `--json` has them as `left_behind`.
 - The same file can be imported again after its import was undone. The pages that the undo put in the bin counted as imported already. The categories, tags and redirects that stayed are used again. A page that a person put in the bin is still left there, unless its import was undone since: then the next import makes it again.
 - `wordpress-importer:import --execute` says where the imported pages are and what to do next, with a link. `--json` has it as `destination`.
 - Requires Capell Core 1.0.100 or later. It accepted older versions, which lack a class it uses.

@@ -188,8 +188,30 @@ final class ExecuteWordPressSpoolSessionAction
             'executed_at' => now(),
         ])->save();
         event(new ImportCompleted($session));
+        $this->removeSpool($session, $disk);
 
         return $report;
+    }
+
+    /**
+     * The files hold every draft and private post, and the authors' email addresses. Once everything is in, nothing reads
+     * them again. A failed import keeps them for its retry.
+     */
+    private function removeSpool(ImportSession $session, Filesystem $disk): void
+    {
+        $directory = $session->working_dir;
+
+        if (! is_string($directory) || $directory === '' || $session->source_package_path !== $directory . '/manifest.json') {
+            return;
+        }
+
+        try {
+            if ($disk->deleteDirectory($directory)) {
+                $session->forceFill(['working_dir' => null, 'source_package_path' => null])->save();
+            }
+        } catch (Throwable $throwable) {
+            report($throwable);
+        }
     }
 
     /**

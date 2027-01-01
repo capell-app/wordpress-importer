@@ -20,6 +20,14 @@ final class SpoolWordPressWxrAction
     use AsFake;
     use AsObject;
 
+    /** Where every import gets a folder of its own. */
+    public static function folder(): string
+    {
+        $configured = config('wordpress-importer.spool.path', 'wordpress-importer/spools');
+
+        return trim(is_string($configured) && $configured !== '' ? $configured : 'wordpress-importer/spools', '/');
+    }
+
     public function handle(string $path): WordPressWxrSpoolData
     {
         $resolvedPath = realpath($path);
@@ -27,7 +35,7 @@ final class SpoolWordPressWxrAction
 
         $diskName = $this->diskName();
         $disk = Storage::disk($diskName);
-        $directory = trim($this->basePath(), '/') . '/' . Str::uuid()->toString();
+        $directory = self::folder() . '/' . Str::uuid()->toString();
         $chunkPaths = [];
         $buffer = [];
         $chunkIndex = 0;
@@ -106,7 +114,7 @@ final class SpoolWordPressWxrAction
         try {
             return json_encode($value, JSON_THROW_ON_ERROR);
         } catch (JsonException $jsonException) {
-            throw new RuntimeException('Unable to encode the WordPress import spool.', previous: $jsonException);
+            throw new RuntimeException('Unable to encode the WordPress import spool.', $jsonException->getCode(), previous: $jsonException);
         }
     }
 
@@ -121,13 +129,6 @@ final class SpoolWordPressWxrAction
         $migrationDisk = config('migration-assistant.disk', 'local');
 
         return is_string($migrationDisk) && $migrationDisk !== '' ? $migrationDisk : 'local';
-    }
-
-    private function basePath(): string
-    {
-        $configured = config('wordpress-importer.spool.path', 'wordpress-importer/spools');
-
-        return is_string($configured) && $configured !== '' ? $configured : 'wordpress-importer/spools';
     }
 
     private function chunkRows(): int
